@@ -12,10 +12,10 @@
  * NOTE: this module has no model — it reads batch/crop data and must never
  * create a collection.
  */
-const express = require("express");
+import express from "express";
 
 const router = express.Router();
 
 // Routes are registered here once the controller is implemented.
 
-module.exports = router;
+export default router;

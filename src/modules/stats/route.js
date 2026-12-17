@@ -12,10 +12,10 @@
  * NOTE: this module has no model — it only aggregates over existing
  * collections and must never create one.
  */
-const express = require("express");
+import express from "express";
 
 const router = express.Router();
 
 // Routes are registered here once the controller is implemented.
 
-module.exports = router;
+export default router;

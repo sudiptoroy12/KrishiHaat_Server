@@ -1,14 +1,16 @@
 /**
- * Central environment configuration.
+ * Central environment configuration (ES Modules).
  * - Loads `.env` from the server root (regardless of the current working directory).
  * - Fails fast with a clear message if a required secret is missing.
  * - Exports one frozen object — the rest of the app must read config from here,
  *   never from process.env directly.
  */
-const path = require("path");
-const dotenv = require("dotenv");
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import dotenv from "dotenv";
 
-dotenv.config({ path: path.resolve(__dirname, "../../.env") });
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(moduleDir, "../../.env") });
 
 // Secrets/settings that must exist before the server starts.
 const REQUIRED = ["MONGODB_URI", "JWT_SECRET", "BETTER_AUTH_SECRET", "CLIENT_URL"];
@@ -57,4 +59,4 @@ const env = Object.freeze({
   isProduction: (process.env.NODE_ENV || "development") === "production",
 });
 
-module.exports = env;
+export default env;

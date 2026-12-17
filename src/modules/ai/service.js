@@ -8,4 +8,4 @@
  *
  * NOTE: no model — this module must never create a collection.
  */
-module.exports = {};
+export default {};

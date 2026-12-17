@@ -9,4 +9,4 @@
  * never a second user store.
  * (Schema defined when the auth phase is implemented.)
  */
-module.exports = {};
+export default {};

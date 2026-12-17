@@ -1,23 +1,23 @@
 /**
- * Express application — middleware pipeline and route mounting.
+ * Express application (ES Modules) — middleware pipeline and route mounting.
  * This file only wires things together; business logic lives in modules.
  *
  * Pipeline:
  *   security headers → CORS allowlist → body parsers → request log
  *   → /api routes → 404 → centralized error handler
  */
-const express = require("express");
-const cors = require("cors");
+import express from "express";
+import cors from "cors";
 
-const env = require("./config/env");
-const apiRoutes = require("./routes");
-const requestLogger = require("./middlewares/logger");
-const notFound = require("./middlewares/notFound");
-const errorHandler = require("./middlewares/errorHandler");
+import env from "./config/env.js";
+import apiRoutes from "./routes/index.js";
+import requestLogger from "./middlewares/logger.js";
+import notFound from "./middlewares/notFound.js";
+import errorHandler from "./middlewares/errorHandler.js";
 
 const app = express();
 
-// Behind a reverse proxy (Render/ Railway / Nginx) trust X-Forwarded-* headers.
+// Behind a reverse proxy (Render / Railway / Nginx) trust X-Forwarded-* headers.
 app.set("trust proxy", 1);
 // Do not advertise the framework.
 app.disable("x-powered-by");
@@ -56,4 +56,4 @@ app.use("/api", apiRoutes);
 app.use(notFound);
 app.use(errorHandler);
 
-module.exports = app;
+export default app;

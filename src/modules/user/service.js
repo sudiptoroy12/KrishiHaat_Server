@@ -3,4 +3,4 @@
  * rules (verify/unverify operators, role filtering).
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

@@ -7,14 +7,13 @@
  *           DELETE /:id         delete (only with no confirmed orders)
  *           PATCH  /:id/status  open→dispatched / open→cancelled / dispatched→delivered
  *           GET    /:id/orders  buyer list for one batch (owner only)
- * Admin:    GET    /admin/...   handled via /api/admin/batches (stats/admin module)
  *
  * Access control: verifyToken + verifyOperator / verifyAdmin (Challenge 2).
  */
-const express = require("express");
+import express from "express";
 
 const router = express.Router();
 
 // Routes are registered here once the controller is implemented.
 
-module.exports = router;
+export default router;

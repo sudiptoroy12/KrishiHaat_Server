@@ -8,10 +8,10 @@
  *
  * Access control: verifyToken + verifyUser (Challenge 2).
  */
-const express = require("express");
+import express from "express";
 
 const router = express.Router();
 
 // Routes are registered here once the controller is implemented.
 
-module.exports = router;
+export default router;

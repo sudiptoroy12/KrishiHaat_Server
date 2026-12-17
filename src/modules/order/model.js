@@ -7,4 +7,4 @@
  * paymentStatus enum (unpaid|paid|refund_pending), tranId (unique), createdAt
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

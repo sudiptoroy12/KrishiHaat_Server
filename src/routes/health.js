@@ -2,9 +2,9 @@
  * GET /api/health — liveness + readiness probe.
  * Public: used by dev checks, deployment platforms and monitoring.
  */
-const express = require("express");
-const { isDbConnected } = require("../config/db");
-const env = require("../config/env");
+import express from "express";
+import { isDbConnected } from "../config/db.js";
+import env from "../config/env.js";
 
 const router = express.Router();
 
@@ -19,4 +19,4 @@ router.get("/", (req, res) => {
   });
 });
 
-module.exports = router;
+export default router;

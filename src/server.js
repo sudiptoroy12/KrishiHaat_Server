@@ -1,11 +1,11 @@
 /**
- * Server entry point — starts HTTP, then connects to MongoDB.
+ * Server entry point (ES Modules) — starts HTTP, then connects to MongoDB.
  * DB failure never blocks the health endpoint in development (it retries);
  * in production a missing database is a fatal error.
  */
-const app = require("./app");
-const env = require("./config/env");
-const { connectDB, disconnectDB } = require("./config/db");
+import app from "./app.js";
+import env from "./config/env.js";
+import { connectDB, disconnectDB } from "./config/db.js";
 
 const server = app.listen(env.PORT, () => {
   console.log(`\n🌱 KrishiHaat API running in ${env.NODE_ENV} mode`);

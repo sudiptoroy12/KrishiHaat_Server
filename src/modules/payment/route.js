@@ -10,10 +10,10 @@
  *
  * success/fail/cancel URLs must point to the DEPLOYED server, never localhost.
  */
-const express = require("express");
+import express from "express";
 
 const router = express.Router();
 
 // Routes are registered here once the controller is implemented.
 
-module.exports = router;
+export default router;

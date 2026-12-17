@@ -3,4 +3,4 @@
  * redirect the buyer to the client result pages.
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

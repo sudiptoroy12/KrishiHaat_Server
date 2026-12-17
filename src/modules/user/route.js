@@ -11,10 +11,10 @@
  * Access control: verifyToken / verifyToken + verifyAdmin (Challenge 2).
  * This module owns the `users` Mongoose model (shared with Better Auth).
  */
-const express = require("express");
+import express from "express";
 
 const router = express.Router();
 
 // Routes are registered here once the controller is implemented.
 
-module.exports = router;
+export default router;

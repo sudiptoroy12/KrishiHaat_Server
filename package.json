@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "KrishiHaat API server - Express + MongoDB with feature-based modular architecture",
   "main": "src/server.js",
+  "type": "module",
   "private": true,
   "scripts": {
     "dev": "nodemon src/server.js",

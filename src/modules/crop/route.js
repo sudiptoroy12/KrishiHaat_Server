@@ -7,10 +7,10 @@
  *
  * Access control uses verifyToken + verifyAdmin (Challenge 2, later phase).
  */
-const express = require("express");
+import express from "express";
 
 const router = express.Router();
 
 // Routes are registered here once the controller is implemented.
 
-module.exports = router;
+export default router;

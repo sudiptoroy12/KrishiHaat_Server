@@ -5,4 +5,4 @@
  * unique tranId generation, SSLCommerz init call.
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

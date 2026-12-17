@@ -3,4 +3,4 @@
  * and shape the JSON response. No business logic lives here.
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

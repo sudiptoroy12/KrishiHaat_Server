@@ -3,4 +3,4 @@
  * { reply }; maps quota/rate-limit failures to a friendly error message.
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

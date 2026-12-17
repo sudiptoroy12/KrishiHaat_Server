@@ -4,4 +4,4 @@
  *   name (unique), category enum, image, season, description, isActive, createdAt
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

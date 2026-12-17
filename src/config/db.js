@@ -1,11 +1,11 @@
 /**
- * MongoDB connection.
+ * MongoDB connection (ES Modules).
  * - Connects without blocking HTTP startup.
  * - Development: retries every 10s if the database is unreachable.
  * - Production: exits with a clear error (a data API without a database is useless).
  */
-const mongoose = require("mongoose");
-const env = require("./env");
+import mongoose from "mongoose";
+import env from "./env.js";
 
 const RETRY_DELAY_MS = 10_000;
 let retryTimer = null;
@@ -17,7 +17,7 @@ mongoose.connection.on("disconnected", () => {
   console.warn("⚠ MongoDB disconnected");
 });
 
-async function connectDB() {
+export async function connectDB() {
   try {
     await mongoose.connect(env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
     if (retryTimer) {
@@ -35,7 +35,7 @@ async function connectDB() {
   }
 }
 
-async function disconnectDB() {
+export async function disconnectDB() {
   if (retryTimer) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -44,8 +44,6 @@ async function disconnectDB() {
 }
 
 /** `true` when the default connection is open — used by the health endpoint. */
-function isDbConnected() {
+export function isDbConnected() {
   return mongoose.connection.readyState === 1;
 }
-
-module.exports = { connectDB, disconnectDB, isDbConnected };

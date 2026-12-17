@@ -6,4 +6,4 @@
  * buyerEmail/operatorEmail/cropName (copied for history & analytics), createdAt
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

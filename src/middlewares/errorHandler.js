@@ -1,12 +1,12 @@
 /**
- * Centralized error handler.
+ * Centralized error handler (ES Modules).
  * Every error in the app funnels here and leaves as a single JSON shape:
  *   { success: false, message: string }
  *
  * Handles: ApiError, Mongoose validation/cast/duplicate-key errors,
  * malformed JSON, and unexpected 500s.
  */
-const env = require("../config/env");
+import env from "../config/env.js";
 
 // Express identifies error handlers by their 4-arg signature; `next` must stay.
 // eslint-disable-next-line no-unused-vars
@@ -58,4 +58,4 @@ function errorHandler(err, req, res, next) {
   });
 }
 
-module.exports = errorHandler;
+export default errorHandler;

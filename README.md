@@ -1,9 +1,9 @@
 # KrishiHaat — Server
 
 Express.js + MongoDB (Mongoose) API for the KrishiHaat Farm-to-Home Harvest
-Pre-Order Platform. Written in **JavaScript** with the feature-based modular
-pattern (Module 57): every feature lives in `src/modules/<feature>/` with its
-own `route → controller → service → model`.
+Pre-Order Platform. Written in **JavaScript (ES Modules)** with the feature-based
+modular pattern (Module 57): every feature lives in `src/modules/<feature>/` with
+its own `route → controller → service → model`.
 
 ## Quick start
 

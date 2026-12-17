@@ -6,4 +6,4 @@
  * status enum (open|dispatched|delivered|cancelled), operatorName/operatorEmail/farmName, createdAt
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};

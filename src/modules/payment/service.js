@@ -6,4 +6,4 @@
  * overselling — never read-subtract-save (Challenge 4).
  * (Implemented in a later phase.)
  */
-module.exports = {};
+export default {};
