@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Environment variables (never commit real credentials)
+.env
+.env.local
+.env.*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Runtime / OS
+.DS_Store
+Thumbs.db
+*.pid
+*.seed
+*.pid.seed
+
+# Coverage / tooling
+coverage/
+.nyc_output/
+
+# Editor
+.vscode/
+.idea/

@@ -1,0 +1,27 @@
+{
+  "name": "krishihaat-server",
+  "version": "1.0.0",
+  "description": "KrishiHaat API server - Express + MongoDB with feature-based modular architecture",
+  "main": "src/server.js",
+  "private": true,
+  "scripts": {
+    "dev": "nodemon src/server.js",
+    "start": "node src/server.js"
+  },
+  "keywords": [
+    "krishihaat",
+    "express",
+    "mongodb",
+    "mongoose"
+  ],
+  "license": "UNLICENSED",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "mongoose": "^9.13.6"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}
