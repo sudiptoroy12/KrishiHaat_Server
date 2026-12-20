@@ -2143,6 +2143,152 @@ async function sectionAi(fixtures) {
   });
 }
 
+async function sectionStats(fixtures) {
+  console.log("\n[stats: user / operator / admin dashboards]");
+  const db = mongoose.connection.getClient().db();
+
+  /*
+   * Independent expected-value calculators: plain JS over a raw find(),
+   * deliberately NOT aggregation pipelines, so a bug in the service's
+   * $group logic cannot be mirrored here by accident.
+   */
+  async function expectedUserStats(email) {
+    const orders = await db.collection("orders").find({ buyerEmail: email }).toArray();
+    const captured = orders.filter((o) => ["paid", "refund_pending"].includes(o.paymentStatus));
+    return {
+      totalOrders: orders.length,
+      activeOrders: orders.filter((o) => ["confirmed", "dispatched"].includes(o.status)).length,
+      totalKg: captured.reduce((s, o) => s + o.quantityKg, 0),
+      totalSpent: captured.reduce((s, o) => s + o.totalAmount, 0),
+    };
+  }
+
+  async function expectedOperatorStats(email) {
+    const batches = await db.collection("batches").find({ operatorEmail: email }).toArray();
+    const payments = await db.collection("payments")
+      .find({ operatorEmail: email, status: "VALID", refundStatus: { $ne: "succeeded" } })
+      .toArray();
+    return {
+      totalBatches: batches.length,
+      openBatches: batches.filter((b) => b.status === "open").length,
+      kgSold: batches.reduce((s, b) => s + (b.totalKg - b.availableKg), 0),
+      revenue: payments.reduce((s, p) => s + p.amount, 0),
+    };
+  }
+
+  await test("GET /user/stats without a token is 401", async () => {
+    const { status } = await api("GET", "/user/stats");
+    assertEq(status, 401, "status");
+  });
+
+  await test("GET /user/stats returns the buyer's own KPIs", async () => {
+    const { status, data } = await api("GET", "/user/stats", { token: fixtures.buyerJwt });
+    assertEq(status, 200, "status");
+    assertEq(data.success, true, "success shape");
+
+    const expected = await expectedUserStats("buyer@test.com");
+    assertEq(data.totalOrders, expected.totalOrders, "totalOrders");
+    assertEq(data.activeOrders, expected.activeOrders, "activeOrders");
+    assertEq(data.totalKg, expected.totalKg, "totalKg (captured orders only)");
+    assertEq(data.totalSpent, expected.totalSpent, "totalSpent (captured orders only)");
+    assert(expected.totalOrders >= 6, `fixture sanity: ${expected.totalOrders} orders`);
+  });
+
+  await test("GET /user/stats scopes by JWT email (another user sees only theirs)", async () => {
+    const { status, data } = await api("GET", "/user/stats", { token: fixtures.operatorJwt });
+    assertEq(status, 200, "status");
+    const expected = await expectedUserStats("op@test.com");
+    assertEq(data.totalOrders, expected.totalOrders, "operator's own orders only");
+    // the operator placed no orders, while the buyer has many
+    assertEq(data.totalOrders, 0, "operator has no orders");
+  });
+
+  await test("GET /operator/stats requires an operator token (403 for user/admin)", async () => {
+    assertEq((await api("GET", "/operator/stats")).status, 401, "no token");
+    assertEq((await api("GET", "/operator/stats", { token: fixtures.buyerJwt })).status, 403, "buyer");
+    assertEq((await api("GET", "/operator/stats", { token: fixtures.adminJwt })).status, 403, "admin");
+  });
+
+  await test("GET /operator/stats returns the operator's own batch KPIs", async () => {
+    const { status, data } = await api("GET", "/operator/stats", { token: fixtures.operatorJwt });
+    assertEq(status, 200, "status");
+
+    const expected = await expectedOperatorStats("op@test.com");
+    assertEq(data.totalBatches, expected.totalBatches, "totalBatches");
+    assertEq(data.openBatches, expected.openBatches, "openBatches");
+    assertEq(data.kgSold, expected.kgSold, "kgSold = totalKg - availableKg");
+    assertEq(data.revenue, expected.revenue, "revenue = VALID payments, refunds excluded");
+    assert(expected.totalBatches >= 4, `fixture sanity: ${expected.totalBatches} batches`);
+    assert(expected.kgSold > 0, `fixture sanity: kgSold ${expected.kgSold}`);
+  });
+
+  await test("GET /admin/stats requires an admin token (403 for others)", async () => {
+    assertEq((await api("GET", "/admin/stats")).status, 401, "no token");
+    assertEq((await api("GET", "/admin/stats", { token: fixtures.buyerJwt })).status, 403, "buyer");
+    assertEq((await api("GET", "/admin/stats", { token: fixtures.operatorJwt })).status, 403, "operator");
+  });
+
+  await test("GET /admin/stats returns platform KPIs + valid revenue", async () => {
+    const { status, data } = await api("GET", "/admin/stats", { token: fixtures.adminJwt });
+    assertEq(status, 200, "status");
+
+    assertEq(data.totalUsers, await db.collection("users").countDocuments(), "totalUsers");
+    assertEq(
+      data.totalOperators,
+      await db.collection("users").countDocuments({ role: "operator" }),
+      "totalOperators"
+    );
+    assertEq(
+      data.pendingOperators,
+      await db.collection("users").countDocuments({ role: "operator", isVerified: false }),
+      "pendingOperators"
+    );
+    assertEq(data.totalBatches, await db.collection("batches").countDocuments(), "totalBatches");
+
+    // Same global KPI as GET /admin/payments: VALID minus completed refunds.
+    const payments = await db.collection("payments")
+      .find({ status: "VALID", refundStatus: { $ne: "succeeded" } })
+      .toArray();
+    assertEq(data.revenue, payments.reduce((s, p) => s + p.amount, 0), "valid revenue");
+    assert(data.revenue > 0, `fixture sanity: revenue ${data.revenue}`);
+  });
+
+  await test("GET /admin/stats chart series: 12 zero-filled months, current month counted", async () => {
+    const { status, data } = await api("GET", "/admin/stats", { token: fixtures.adminJwt });
+    assertEq(status, 200, "status");
+
+    const series = data.ordersPerMonth;
+    assert(Array.isArray(series), "ordersPerMonth is an array");
+    assertEq(series.length, 12, "12 months");
+
+    // ascending YYYY-MM, contiguous
+    for (let i = 1; i < series.length; i += 1) {
+      assert(series[i].month > series[i - 1].month, `ascending at ${i}: ${series[i - 1].month} -> ${series[i].month}`);
+    }
+    // every entry has the right shape
+    assert(series.every((s) => /^\d{4}-\d{2}$/.test(s.month) && Number.isInteger(s.orders)), "shape");
+
+    // every fixture order was created during this run -> the current month
+    // must account for ALL of them.
+    const now = new Date();
+    const currentKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+    const current = series.find((s) => s.month === currentKey);
+    assert(current, `current month ${currentKey} missing from series`);
+    assertEq(current.orders, await db.collection("orders").countDocuments(), "current month counts every order");
+  });
+
+  await test("a user's stats never include another user's orders (spoof-proof)", async () => {
+    // The stranger's order exists in the DB; buyer numbers must ignore it.
+    const stranger = await db.collection("orders").countDocuments({ buyerEmail: "stranger@test.com" });
+    assert(stranger > 0, "fixture: stranger order exists");
+
+    const { data } = await api("GET", "/user/stats", { token: fixtures.buyerJwt });
+    const expected = await expectedUserStats("buyer@test.com");
+    assertEq(data.totalOrders, expected.totalOrders, "stranger's orders excluded");
+    assert(data.totalOrders < (await db.collection("orders").countDocuments()), "not the global count");
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -2169,7 +2315,8 @@ async function main() {
     await sectionOrders(fixtures);
     await sectionPayments(fixtures);
     await sectionAi(fixtures);
-    // future sections: stats
+    await sectionStats(fixtures);
+    // (all sections landed - see the section list above)
   } finally {
     await mongoose.disconnect().catch(() => {});
     await stopServer();
