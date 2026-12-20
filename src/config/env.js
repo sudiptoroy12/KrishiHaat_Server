@@ -77,6 +77,9 @@ const env = Object.freeze({
   // Gemini key stays on the server - never send it to the browser.
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || "",
   GEMINI_MODEL: process.env.GEMINI_MODEL || "gemini-2.0-flash",
+  // Optional API endpoint override - used by the test suite's local Gemini
+  // stub (the SDK documents httpOptions.baseUrl for this). Empty = Google.
+  GEMINI_BASE_URL: process.env.GEMINI_BASE_URL || "",
 
   isProduction: (process.env.NODE_ENV || "development") === "production",
 });

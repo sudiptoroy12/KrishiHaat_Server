@@ -77,7 +77,7 @@ async function api(method, p, { token, body, headers = {} } = {}) {
   } catch {
     /* non-JSON response */
   }
-  return { status: res.status, data };
+  return { status: res.status, data, headers: res.headers };
 }
 
 /*
@@ -214,6 +214,82 @@ function signWebhook(payload, secret = MOCK_WEBHOOK_SECRET) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Mock Gemini (offline AI endpoint)                                    */
+/* ------------------------------------------------------------------ */
+/*
+ * The @google/genai client is pointed here via GEMINI_BASE_URL
+ * (httpOptions.baseUrl), so the whole /api/ai/assistant path runs
+ * offline: prompt assembly, system instruction, data digest and error
+ * mapping are all exercised for real against local JSON.
+ */
+let mockGemini = null;
+
+async function startMockGemini() {
+  const control = { mode: "ok", failNext: 0 };
+  const requests = []; // captured bodies, so tests can inspect the prompt
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const url = new URL(req.url, "http://mock");
+      const send = (code, obj) => {
+        res.writeHead(code, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+
+      // POST /v1/models/<model>:generateContent
+      if (
+        req.method === "POST" &&
+        /\/models\/[^/]+:generateContent$/.test(url.pathname)
+      ) {
+        let payload = {};
+        try {
+          payload = body ? JSON.parse(body) : {};
+        } catch {
+          return send(400, { error: { message: "mock: bad json" } });
+        }
+        requests.push(payload);
+
+        if (control.mode === "quota") {
+          return send(429, {
+            error: { code: 429, message: "RESOURCE_EXHAUSTED: Quota exceeded", status: "RESOURCE_EXHAUSTED" },
+          });
+        }
+        if (control.mode === "server-error") {
+          return send(503, { error: { code: 503, message: "overloaded", status: "UNAVAILABLE" } });
+        }
+        if (control.failNext > 0) {
+          control.failNext -= 1;
+          return send(500, { error: { message: "mock: induced failure" } });
+        }
+        return send(200, {
+          candidates: [
+            {
+              content: { role: "model", parts: [{ text: `MOCK REPLY #${requests.length}` }] },
+              finishReason: "STOP",
+            },
+          ],
+        });
+      }
+
+      return send(404, { error: { message: `mock: unhandled ${req.method} ${url.pathname}` } });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  mockGemini = { server, port: server.address().port, control, requests };
+  return mockGemini;
+}
+
+function stopMockGemini() {
+  if (mockGemini) {
+    mockGemini.server.close();
+    mockGemini = null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Server lifecycle                                                    */
 /* ------------------------------------------------------------------ */
 let child = null;
@@ -232,6 +308,9 @@ async function startServer() {
       STRIPE_API_HOST: "127.0.0.1",
       STRIPE_API_PORT: String(mockStripe.port),
       STRIPE_API_PROTOCOL: "http",
+      // Point the Gemini SDK at the local stub (documented baseUrl override).
+      GEMINI_API_KEY: "AIzaMockKeyForOfflineTests",
+      GEMINI_BASE_URL: `http://127.0.0.1:${mockGemini.port}/`,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -1942,6 +2021,128 @@ async function sectionPayments(fixtures) {
   });
 }
 
+async function sectionAi(fixtures) {
+  console.log("\n[ai: Harvest Assistant (Gemini)]");
+
+  const ask = (body, token = fixtures.buyerJwt) =>
+    api("POST", "/ai/assistant", { token, body });
+
+  // Prompt inspection helper - what did the server actually send?
+  const lastPrompt = () => mockGemini.requests.at(-1);
+
+  // Setup: the orders section drained "Order Test Batch" to 0 kg (oversell
+  // test), so create a fresh batch with stock for the digest assertions.
+  await test("setup: open batch with stock for the digest", async () => {
+    const { status, data } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: {
+        cropId: fixtures.batchCropId,
+        title: "AI Digest Batch",
+        district: "Rajshahi",
+        harvestDate: new Date(Date.now() + 5 * 86400000).toISOString(),
+        totalKg: 50,
+        pricePerKg: 90,
+        minOrderKg: 2,
+        deliveryCharge: 40,
+      },
+    });
+    assertEq(status, 201, "status");
+    fixtures.aiBatchId = data.batch._id;
+  });
+
+  await test("POST /ai/assistant without a token is 401", async () => {
+    const { status } = await api("POST", "/ai/assistant", { body: { message: "hi" } });
+    assertEq(status, 401, "status");
+  });
+
+  await test("POST /ai/assistant with an empty body is 400", async () => {
+    const { status, data } = await ask({});
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("message"), `message: ${data.message}`);
+  });
+
+  await test("POST /ai/assistant rejects an over-long message (400)", async () => {
+    const { status, data } = await ask({ message: "x".repeat(2001) });
+    assertEq(status, 400, "status");
+    assert(String(data.message).includes("2000"), `message: ${data.message}`);
+  });
+
+  await test("POST /ai/assistant returns { reply } and injects system instruction + real data", async () => {
+    const before = mockGemini.requests.length;
+    const { status, data } = await ask({ message: "I need 10 kg of mango in Dhaka" });
+    assertEq(status, 200, "status");
+    assertEq(data.success, true, "success shape");
+    assert(String(data.reply).startsWith("MOCK REPLY"), `reply: ${data.reply}`);
+
+    assertEq(mockGemini.requests.length, before + 1, "one Gemini call made");
+    const sent = lastPrompt();
+    // system instruction (plan 10, verbatim start)
+    const sys = sent.systemInstruction?.parts?.map((p) => p.text).join("") ?? "";
+    assert(String(sys).includes("KrishiHaat's friendly farm-produce assistant"), "system instruction");
+    assert(String(sys).includes("Stay on topic"), "system instruction on-topic rule");
+
+    const contents = Array.isArray(sent.contents) ? JSON.stringify(sent.contents) : String(sent.contents ?? "");
+    assert(contents.includes("REAL PLATFORM DATA"), "data digest section");
+    // the fresh open batch with stock must be in the digest...
+    assert(contents.includes("AI Digest Batch"), "open batch with stock injected");
+    assert(contents.includes("Rajshahi"), "batch district injected");
+    // ...while the drained batch (availableKg 0) must NOT be (plan 10)
+    assert(!contents.includes("Order Test Batch"), "sold-out batch excluded");
+    assert(contents.includes("Aman Paddy"), "crop injected");
+    assert(contents.includes("BUYER'S QUESTION"), "question section");
+    assert(contents.includes("I need 10 kg of mango in Dhaka"), "buyer message");
+  });
+
+  await test("every logged-in role may use the assistant (verifyUser)", async () => {
+    const op = await ask({ message: "what is open?" }, fixtures.operatorJwt);
+    assertEq(op.status, 200, "operator");
+    assert(String(op.data.reply).startsWith("MOCK REPLY"), "operator reply");
+
+    const admin = await ask({ message: "what is open?" }, fixtures.adminJwt);
+    assertEq(admin.status, 200, "admin");
+  });
+
+  await test("Gemini quota exhaustion maps to a friendly 429", async () => {
+    mockGemini.control.mode = "quota";
+    try {
+      const { status, data } = await ask({ message: "any batches?" });
+      assertEq(status, 429, "status");
+      assert(String(data.message).toLowerCase().includes("please wait"), `message: ${data.message}`);
+      assert(!String(data.message).toLowerCase().includes("quota"), "no upstream jargon leaked");
+    } finally {
+      mockGemini.control.mode = "ok";
+    }
+  });
+
+  await test("Gemini 5xx maps to a friendly 502", async () => {
+    mockGemini.control.mode = "server-error";
+    try {
+      const { status, data } = await ask({ message: "any batches?" });
+      assertEq(status, 502, "status");
+      assert(String(data.success) === "false", "error shape");
+      assert(String(data.message).toLowerCase().includes("try again"), `message: ${data.message}`);
+    } finally {
+      mockGemini.control.mode = "ok";
+    }
+  });
+
+  // LAST: this burns the 10/min budget for buyer@test.com, so nothing
+  // after it may depend on the assistant still being reachable.
+  await test("rate limit: 11 requests in a minute -> 429 with Retry-After", async () => {
+    let last;
+    for (let i = 0; i < 11; i += 1) {
+      last = await ask({ message: `ping ${i}` });
+    }
+    assertEq(last.status, 429, "11th request in the window");
+    assert(String(last.data.message).toLowerCase().includes("too many"), `message: ${last.data.message}`);
+    assert(last.headers.get("retry-after"), "Retry-After header set");
+
+    // a different user is unaffected (keyed by email, not IP)
+    const other = await ask({ message: "still works?" }, fixtures.operatorJwt);
+    assertEq(other.status, 200, "another user is not starved");
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -1949,6 +2150,8 @@ async function main() {
   console.log(`KrishiHaat server tests -> ${BASE}`);
   await startMockStripe();
   console.log(`mock stripe up on :${mockStripe.port}`);
+  await startMockGemini();
+  console.log(`mock gemini up on :${mockGemini.port}`);
   await startServer();
   console.log("server up");
 
@@ -1965,11 +2168,13 @@ async function main() {
     await sectionBatches(fixtures);
     await sectionOrders(fixtures);
     await sectionPayments(fixtures);
-    // future sections: ai, stats
+    await sectionAi(fixtures);
+    // future sections: stats
   } finally {
     await mongoose.disconnect().catch(() => {});
     await stopServer();
     stopMockStripe();
+    stopMockGemini();
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

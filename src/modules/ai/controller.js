@@ -1,6 +1,17 @@
 /**
- * AI controller — validates the message, calls the AI service, returns
- * { reply }; maps quota/rate-limit failures to a friendly error message.
- * (Implemented in a later phase.)
+ * AI controller - thin: validate the message, call the service, respond
+ * { reply }. Quota/availability failures arrive as ApiError and leave
+ * through the centralized error handler with a friendly message.
  */
-export default {};
+import { ok } from "../../utils/respond.js";
+import * as aiService from "./service.js";
+
+/** POST /api/ai/assistant - Harvest Assistant chat. */
+export async function assistant(req, res, next) {
+  try {
+    const { reply } = await aiService.askAssistant(req.body ?? {});
+    return ok(res, { reply });
+  } catch (err) {
+    return next(err);
+  }
+}

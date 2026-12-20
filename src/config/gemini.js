@@ -16,7 +16,12 @@ export function isGeminiConfigured() {
 /** Lazy Gemini client - constructing it performs no network I/O. */
 export function getGenAI() {
   if (!client) {
-    client = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+    const options = { apiKey: env.GEMINI_API_KEY };
+    // Local endpoint override (the test suite's Gemini stub).
+    if (env.GEMINI_BASE_URL) {
+      options.httpOptions = { baseUrl: env.GEMINI_BASE_URL };
+    }
+    client = new GoogleGenAI(options);
   }
   return client;
 }
