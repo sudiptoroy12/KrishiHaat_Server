@@ -55,6 +55,12 @@ const env = Object.freeze({
   STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
   // BDT is a supported Stripe presentment currency (DEVELOPMENT_PLAN.md 9).
   STRIPE_CURRENCY: (process.env.STRIPE_CURRENCY || "bdt").toLowerCase(),
+  // Optional API endpoint override - used with stripe-mock / a local mock
+  // in the test suite (Stripe documents host/port/protocol for this).
+  // Empty = the real Stripe API.
+  STRIPE_API_HOST: process.env.STRIPE_API_HOST || "",
+  STRIPE_API_PORT: Number(process.env.STRIPE_API_PORT) || 0,
+  STRIPE_API_PROTOCOL: process.env.STRIPE_API_PROTOCOL || "",
 
   // Where Stripe sends the buyer after Checkout (client pages, never localhost API).
   CLIENT_PAYMENT_SUCCESS_URL:

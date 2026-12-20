@@ -12,9 +12,11 @@
  * payment -> ai -> stats).
  */
 import { spawn } from "node:child_process";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import mongoose from "mongoose";
+import Stripe from "stripe";
 
 import env from "../src/config/env.js";
 import { signToken } from "../src/utils/jwt.js";
@@ -74,6 +76,133 @@ async function api(method, p, { token, body, headers = {} } = {}) {
   return { status: res.status, data };
 }
 
+/*
+ * Mock Stripe (offline E2E for checkout + webhook).
+ * The Stripe SDK is pointed here via STRIPE_API_HOST/PORT/PROTOCOL (the
+ * documented host/port/protocol override), so session creation, session
+ * retrieval and refunds run for real against local JSON endpoints - no
+ * network, no keys. Webhook signatures are generated locally too.
+ */
+let mockStripe = null;
+
+/**
+ * The Stripe SDK posts application/x-www-form-urlencoded with bracket
+ * notation (line_items[0][price_data][unit_amount]=125000). Unflatten it;
+ * accept JSON too for convenience.
+ */
+function parseStripeBody(body, contentType) {
+  if (!body) return {};
+  if (!(contentType || "").toLowerCase().includes("application/x-www-form-urlencoded")) {
+    return JSON.parse(body);
+  }
+  const out = {};
+  for (const [key, value] of new URLSearchParams(body)) {
+    const parts = key.replace(/\]/g, "").split("[");
+    let cur = out;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const p = parts[i];
+      if (cur[p] === undefined) cur[p] = /^\d+$/.test(parts[i + 1]) ? [] : {};
+      cur = cur[p];
+    }
+    cur[parts[parts.length - 1]] = value;
+  }
+  return out;
+}
+
+async function startMockStripe() {
+  const sessions = new Map(); // id -> session object (mutable by tests)
+  const control = { failNextCreates: 0 };
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const url = new URL(req.url, "http://mock");
+      const send = (code, obj) => {
+        res.writeHead(code, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      let payload = {};
+      try {
+        payload = parseStripeBody(body, req.headers["content-type"]);
+      } catch {
+        return send(400, { error: { message: "mock: bad body" } });
+      }
+
+      // POST /v1/checkout/sessions
+      if (req.method === "POST" && url.pathname === "/v1/checkout/sessions") {
+        if (control.failNextCreates > 0) {
+          control.failNextCreates -= 1;
+          return send(500, { error: { message: "mock: induced failure" } });
+        }
+        const priceData = payload.line_items?.[0]?.price_data ?? {};
+        const id = `cs_test_${Math.random().toString(36).slice(2, 14)}${Date.now().toString(36)}`;
+        const session = {
+          id,
+          object: "checkout.session",
+          status: "open",
+          payment_status: "unpaid", // tests flip this to "paid" pre-webhook
+          amount_total: Number(priceData.unit_amount) || 0, // echo: our server sent it
+          currency: priceData.currency ?? "bdt",
+          metadata: payload.metadata ?? {},
+          client_reference_id: payload.client_reference_id ?? null,
+          customer_email: payload.customer_email ?? null,
+          success_url: payload.success_url ?? null,
+          cancel_url: payload.cancel_url ?? null,
+          url: `https://checkout.stripe.com/c/pay/${id}`,
+          created: Math.floor(Date.now() / 1000),
+        };
+        sessions.set(id, session);
+        return send(200, session);
+      }
+
+      // GET /v1/checkout/sessions/:id (webhook verification + success page)
+      const m = url.pathname.match(/^\/v1\/checkout\/sessions\/([^/]+)$/);
+      if (req.method === "GET" && m) {
+        const session = sessions.get(m[1]);
+        if (!session) {
+          return send(404, { error: { message: "No such checkout session" } });
+        }
+        return send(200, session);
+      }
+
+      // POST /v1/refunds (admin refund flow)
+      if (req.method === "POST" && url.pathname === "/v1/refunds") {
+        return send(200, {
+          id: `re_test_${Math.random().toString(36).slice(2, 14)}`,
+          object: "refund",
+          payment_intent: payload.payment_intent ?? null,
+          amount: Number(payload.amount) || 0,
+          currency: "bdt",
+          status: "succeeded",
+          metadata: payload.metadata ?? {},
+          created: Math.floor(Date.now() / 1000),
+        });
+      }
+
+      return send(404, {
+        error: { message: `mock: unhandled ${req.method} ${url.pathname}` },
+      });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  mockStripe = { server, port: server.address().port, sessions, control };
+  return mockStripe;
+}
+
+function stopMockStripe() {
+  if (mockStripe) {
+    mockStripe.server.close();
+    mockStripe = null;
+  }
+}
+
+/** Sign a payload exactly like Stripe does (local HMAC - offline). */
+function signWebhook(payload, secret = env.STRIPE_WEBHOOK_SECRET) {
+  return Stripe.webhooks.generateTestHeaderString({ payload, secret });
+}
+
 /* ------------------------------------------------------------------ */
 /* Server lifecycle                                                    */
 /* ------------------------------------------------------------------ */
@@ -83,7 +212,17 @@ const serverLog = [];
 async function startServer() {
   child = spawn(process.execPath, ["src/server.js"], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(PORT), NODE_ENV: "test" },
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      NODE_ENV: "test",
+      // Point the Stripe SDK at the local mock (documented override).
+      STRIPE_SECRET_KEY: "sk_test_mock_key_for_offline_tests",
+      STRIPE_WEBHOOK_SECRET: "whsec_test_mock_secret",
+      STRIPE_API_HOST: "127.0.0.1",
+      STRIPE_API_PORT: String(mockStripe.port),
+      STRIPE_API_PROTOCOL: "http",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout.on("data", (d) => serverLog.push(String(d)));
@@ -1047,11 +1186,312 @@ async function sectionBatches(fixtures) {
   });
 }
 
+async function sectionOrders(fixtures) {
+  console.log("\n[orders: buyer pre-order + Stripe session]");
+  const db = mongoose.connection.getClient().db();
+  const futureDate = new Date(Date.now() + 7 * 86400000).toISOString();
+
+  // Setup: a fresh OPEN batch to order from (batch1 is delivered,
+  // batch2 cancelled) + an open batch whose harvest date has passed.
+  await test("setup: open order batch + past-harvest batch", async () => {
+    const open = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: {
+        cropId: fixtures.batchCropId,
+        title: "Order Test Batch",
+        district: "Dhaka",
+        harvestDate: futureDate,
+        totalKg: 100,
+        pricePerKg: 120,
+        minOrderKg: 5,
+        deliveryCharge: 50,
+      },
+    });
+    assertEq(open.status, 201, "open batch create");
+    fixtures.orderBatchId = open.data.batch._id;
+
+    const now = new Date();
+    const { insertedId } = await db.collection("batches").insertOne({
+      cropId: new mongoose.Types.ObjectId(fixtures.batchCropId),
+      cropName: "Aman Paddy",
+      category: "Rice & Grain",
+      title: "Past Harvest Batch",
+      description: "",
+      image: "",
+      district: "Dhaka",
+      harvestDate: new Date(Date.now() - 86400000),
+      totalKg: 30,
+      availableKg: 30,
+      pricePerKg: 100,
+      minOrderKg: 5,
+      deliveryCharge: 0,
+      status: "open",
+      operatorName: "Test Operator",
+      operatorEmail: "op@test.com",
+      farmName: "Green Fields",
+      createdAt: now,
+      updatedAt: now,
+    });
+    fixtures.pastBatchId = String(insertedId);
+  });
+
+  const validForm = (overrides = {}) => ({
+    batchId: fixtures.orderBatchId,
+    quantityKg: 10,
+    phone: "01711111111",
+    district: "Dhaka",
+    address: "12 Kalabagan Road",
+    ...overrides,
+  });
+
+  await test("POST /orders without a token is 401", async () => {
+    const { status } = await api("POST", "/orders", { body: validForm() });
+    assertEq(status, 401, "status");
+  });
+
+  await test("POST /orders with an empty payload is 400", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: {},
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("batch id"), `message: ${data.message}`);
+  });
+
+  await test("POST /orders with an unknown batch is 404", async () => {
+    const { status } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ batchId: "000000000000000000000000" }),
+    });
+    assertEq(status, 404, "status");
+  });
+
+  await test("POST /orders rejects a non-whole quantityKg", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ quantityKg: 10.5 }),
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("whole number"), `message: ${data.message}`);
+  });
+
+  await test("POST /orders rejects quantityKg below minOrderKg", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ quantityKg: 3 }),
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).includes("Minimum order"), `message: ${data.message}`);
+  });
+
+  await test("POST /orders rejects quantityKg above availableKg", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ quantityKg: 101 }),
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).includes("available"), `message: ${data.message}`);
+  });
+
+  await test("POST /orders rejects an unknown delivery district", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ district: "Atlantis" }),
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("district"), `message: ${data.message}`);
+  });
+
+  await test("POST /orders requires phone and address", async () => {
+    const { status } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ address: "" }),
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("POST /orders rejects a past harvest date", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ batchId: fixtures.pastBatchId }),
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("harvest"), `message: ${data.message}`);
+    await db.collection("batches").deleteOne({ _id: new mongoose.Types.ObjectId(fixtures.pastBatchId) });
+  });
+
+  await test("POST /orders rejects a non-open batch (409)", async () => {
+    const { status } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({ batchId: fixtures.batch2Id }), // cancelled in batch section
+    });
+    assertEq(status, 409, "status");
+  });
+
+  await test("POST /orders creates a pending order with server-calculated totalAmount (R2)", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm(), // 10 kg x 120 + 50 delivery = 1250
+    });
+    assertEq(status, 201, "status");
+    assert(String(data.url).includes("checkout.stripe.com"), `url: ${data.url}`);
+
+    const o = data.order;
+    assertEq(o.status, "pending", "status");
+    assertEq(o.paymentStatus, "unpaid", "paymentStatus");
+    assert(String(o.tranId).startsWith("KH-"), `tranId: ${o.tranId}`);
+    assertEq(o.totalAmount, 1250, "totalAmount = 10*120 + 50 (never from body)");
+    assertEq(o.quantityKg, 10, "quantityKg");
+    assertEq(o.pricePerKg, 120, "pricePerKg copied from batch");
+    assertEq(o.deliveryCharge, 50, "deliveryCharge copied from batch");
+    assertEq(o.buyerEmail, "buyer@test.com", "buyerEmail from token");
+    assertEq(o.buyerName, "Renamed Buyer", "buyerName from token, not body");
+    assertEq(o.operatorEmail, "op@test.com", "operatorEmail from batch");
+    assertEq(o.batchTitle, "Order Test Batch", "denormalized batchTitle");
+    assertEq(o.cropName, "Aman Paddy", "denormalized cropName");
+    assertEq(o.deliveryDistrict, "Dhaka", "deliveryDistrict from form");
+    fixtures.buyerOrderId = o._id;
+    fixtures.buyerOrderTranId = o.tranId;
+  });
+
+  await test("client-sent prices/emails are ignored (R2/R3 spoof attempt)", async () => {
+    const { status, data } = await api("POST", "/orders", {
+      token: fixtures.buyerJwt,
+      body: validForm({
+        quantityKg: 20,
+        pricePerKg: 1,          // spoof - must be ignored
+        totalAmount: 1,         // spoof - must be ignored
+        buyerEmail: "evil@x.com", // spoof - must be ignored
+        status: "confirmed",    // spoof - must be ignored
+      }),
+    });
+    assertEq(status, 201, "status");
+    assertEq(data.order.totalAmount, 2450, "20*120 + 50 recomputed server-side");
+    assertEq(data.order.buyerEmail, "buyer@test.com", "buyerEmail stays the token's");
+    assertEq(data.order.status, "pending", "status forced to pending");
+    fixtures.buyerOrderId2 = data.order._id;
+  });
+
+  await test("the Checkout Session mirrors the order (amount x100, currency, metadata)", async () => {
+    const session = [...mockStripe.sessions.values()].find(
+      (s) => s.metadata?.orderId === fixtures.buyerOrderId
+    );
+    assert(session, "session for the order not found in the mock");
+    assertEq(session.amount_total, 125000, "amount_total = 1250 x 100 poisha");
+    assertEq(session.currency, "bdt", "currency");
+    assertEq(session.metadata.tranId, fixtures.buyerOrderTranId, "metadata.tranId");
+    assertEq(session.metadata.batchId, fixtures.orderBatchId, "metadata.batchId");
+    assertEq(session.client_reference_id, fixtures.buyerOrderTranId, "client_reference_id");
+    assertEq(session.customer_email, "buyer@test.com", "customer_email");
+  });
+
+  await test("creating an order does NOT touch availableKg (only the webhook may, R4)", async () => {
+    const { status, data } = await api("GET", `/batches/${fixtures.orderBatchId}`);
+    assertEq(status, 200, "status");
+    assertEq(data.batch.availableKg, 100, "availableKg unchanged after 2 pending orders");
+  });
+
+  await test("a failed session marks the order failed (502, /payment/fail case)", async () => {
+    // Fail more creates than the SDK can retry (it retries 5xx twice),
+    // then always reset so later tests get healthy sessions again.
+    mockStripe.control.failNextCreates = 10;
+    let status;
+    let data;
+    try {
+      ({ status, data } = await api("POST", "/orders", {
+        token: fixtures.buyerJwt,
+        body: validForm({ quantityKg: 5 }),
+      }));
+    } finally {
+      mockStripe.control.failNextCreates = 0;
+    }
+    assertEq(status, 502, "status");
+    assert(String(data.message).toLowerCase().includes("checkout"), `message: ${data.message}`);
+
+    const failed = await db
+      .collection("orders")
+      .find({ buyerEmail: "buyer@test.com", quantityKg: 5, totalAmount: 650 })
+      .toArray();
+    assertEq(failed.length, 1, "exactly one 5kg/650 BDT order stored");
+    assertEq(failed[0].status, "failed", "order frozen as failed");
+    assertEq(failed[0].paymentStatus, "unpaid", "paymentStatus stays unpaid");
+  });
+
+  await test("GET /orders/my returns only the caller's orders", async () => {
+    // foreign order that must never appear
+    const now = new Date();
+    await db.collection("orders").insertOne({
+      batchId: new mongoose.Types.ObjectId(fixtures.orderBatchId),
+      batchTitle: "Order Test Batch",
+      cropName: "Aman Paddy",
+      image: "",
+      harvestDate: now,
+      operatorEmail: "op@test.com",
+      farmName: "Green Fields",
+      buyerName: "Stranger",
+      buyerEmail: "stranger@test.com",
+      buyerPhone: "01999999999",
+      deliveryAddress: "Nowhere",
+      deliveryDistrict: "Dhaka",
+      quantityKg: 7,
+      pricePerKg: 120,
+      deliveryCharge: 50,
+      totalAmount: 890,
+      status: "pending",
+      paymentStatus: "unpaid",
+      tranId: `KH-TEST-FOREIGN-${Date.now()}`,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const { status, data } = await api("GET", "/orders/my", { token: fixtures.buyerJwt });
+    assertEq(status, 200, "status");
+    assert(data.orders.length >= 3, `expected >=3 own orders, got ${data.orders.length}`);
+    assert(data.orders.every((o) => o.buyerEmail === "buyer@test.com"), "foreign order leaked");
+    assert(!data.orders.some((o) => String(o.tranId).startsWith("KH-TEST-FOREIGN")), "stranger order leaked");
+    assert(data.orders.some((o) => o._id === fixtures.buyerOrderId), "first order missing");
+    assert(data.orders.some((o) => o._id === fixtures.buyerOrderId2), "second order missing");
+  });
+
+  await test("GET /orders/my?status=failed filters correctly; bogus status 400", async () => {
+    const failed = await api("GET", "/orders/my?status=failed", { token: fixtures.buyerJwt });
+    assertEq(failed.status, 200, "status");
+    assert(failed.data.orders.length >= 1, "failed order missing");
+    assert(failed.data.orders.every((o) => o.status === "failed"), "filter applies");
+
+    const bogus = await api("GET", "/orders/my?status=banana", { token: fixtures.buyerJwt });
+    assertEq(bogus.status, 400, "bogus filter");
+  });
+
+  await test("GET /orders/:id - owner 200, others 404 (existence hidden), bad id 400", async () => {
+    let r = await api("GET", `/orders/${fixtures.buyerOrderId}`, { token: fixtures.buyerJwt });
+    assertEq(r.status, 200, "owner");
+    assertEq(r.data.order.tranId, fixtures.buyerOrderTranId, "tranId");
+
+    r = await api("GET", `/orders/${fixtures.buyerOrderId}`, { token: fixtures.operatorJwt });
+    assertEq(r.status, 404, "other user");
+
+    r = await api("GET", `/orders/${fixtures.buyerOrderId}`, { token: fixtures.adminJwt });
+    assertEq(r.status, 404, "admin (no cross-user reads)");
+
+    r = await api("GET", `/orders/${fixtures.buyerOrderId}`);
+    assertEq(r.status, 401, "no token");
+
+    r = await api("GET", "/orders/nope", { token: fixtures.buyerJwt });
+    assertEq(r.status, 400, "malformed id");
+
+    r = await api("GET", "/orders/000000000000000000000000", { token: fixtures.buyerJwt });
+    assertEq(r.status, 404, "unknown id");
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 async function main() {
   console.log(`KrishiHaat server tests -> ${BASE}`);
+  await startMockStripe();
+  console.log(`mock stripe up on :${mockStripe.port}`);
   await startServer();
   console.log("server up");
 
@@ -1066,10 +1506,12 @@ async function main() {
     await sectionAdminUsers(fixtures);
     await sectionCrops(fixtures);
     await sectionBatches(fixtures);
-    // future sections: order, payment, ai, stats
+    await sectionOrders(fixtures);
+    // future sections: payment, ai, stats
   } finally {
     await mongoose.disconnect().catch(() => {});
     await stopServer();
+    stopMockStripe();
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
@@ -1083,5 +1525,6 @@ main().catch(async (err) => {
   console.error("FATAL:", err);
   console.error(serverLog.join(""));
   await stopServer();
+  stopMockStripe();
   process.exit(1);
 });

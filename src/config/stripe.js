@@ -14,7 +14,15 @@ let stripeClient = null;
 /** Lazy Stripe client - constructing it performs no network I/O. */
 export function getStripe() {
   if (!stripeClient) {
-    stripeClient = new Stripe(env.STRIPE_SECRET_KEY);
+    const options = {};
+    // Local endpoint override (stripe-mock / the test suite's mock Stripe).
+    if (env.STRIPE_API_HOST) {
+      options.host = env.STRIPE_API_HOST;
+      options.port = env.STRIPE_API_PORT || 443;
+      options.protocol =
+        env.STRIPE_API_PROTOCOL || (options.port === 443 ? "https" : "http");
+    }
+    stripeClient = new Stripe(env.STRIPE_SECRET_KEY, options);
   }
   return stripeClient;
 }
