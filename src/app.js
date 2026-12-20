@@ -27,12 +27,14 @@ app.disable("x-powered-by");
 app.use(securityHeaders);
 
 // CORS - only origins from the CLIENT_URL allowlist may call this API.
+// Credentials are OFF (plan 13.8): sessions travel as Bearer headers via
+// Better Auth's bearer plugin, so no cookies cross the origin boundary.
 app.use(
   cors({
     origin: env.ALLOWED_ORIGINS,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
-    credentials: true,
+    credentials: false,
   })
 );
 

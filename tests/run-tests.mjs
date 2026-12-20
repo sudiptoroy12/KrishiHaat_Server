@@ -2289,6 +2289,118 @@ async function sectionStats(fixtures) {
   });
 }
 
+async function sectionMatrix(fixtures) {
+  console.log("\n[matrix: every route's auth + role gate]");
+
+  /*
+   * Table-driven sweep of the whole API surface (plan 7.4 + 8).
+   * For each protected route we assert three things:
+   *   no token      -> 401
+   *   wrong role    -> 403
+   *   correct role  -> NOT 401 and NOT 403 (the gate passed; the handler
+   *                    may still 400/404 on dummy input, which is fine)
+   * Public routes must answer 200 with no token at all.
+   *
+   * The operator account is verified at this point (batch section), so
+   * operator rows exercise the real role rule, not the verification gate.
+   */
+  const bogusId = "000000000000000000000000";
+  const dummy = { message: "matrix probe", batchId: bogusId, quantityKg: 1 };
+
+  // [method, path, access, wrong-role token]
+  //   access: "public" | "user" | "operator" | "admin"
+  const routes = [
+    ["GET", "/profile", "user", null],
+    ["PATCH", "/profile", "user", null],
+    ["GET", "/admin/users", "admin", fixtures.buyerJwt],
+    ["PATCH", `/admin/users/${fixtures.op2Id}/verify`, "admin", fixtures.buyerJwt],
+    ["GET", "/crops", "public", null],
+    ["POST", "/crops", "admin", fixtures.buyerJwt],
+    ["PATCH", `/crops/${bogusId}`, "admin", fixtures.buyerJwt],
+    ["DELETE", `/crops/${bogusId}`, "admin", fixtures.buyerJwt],
+    ["GET", "/batches", "public", null],
+    ["GET", `/batches/${bogusId}`, "public", null],
+    ["GET", "/batches/mine", "operator", fixtures.buyerJwt],
+    ["POST", "/batches", "operator", fixtures.buyerJwt],
+    ["PATCH", `/batches/${bogusId}`, "operator", fixtures.buyerJwt],
+    ["DELETE", `/batches/${bogusId}`, "operator", fixtures.buyerJwt],
+    ["PATCH", `/batches/${bogusId}/status`, "operator", fixtures.buyerJwt],
+    ["GET", `/batches/${bogusId}/orders`, "operator", fixtures.buyerJwt],
+    ["GET", "/admin/batches", "admin", fixtures.buyerJwt],
+    ["POST", "/orders", "user", null],
+    ["GET", "/orders/my", "user", null],
+    ["GET", `/orders/${bogusId}`, "user", null],
+    ["GET", "/payment/session?session_id=x", "user", null],
+    ["POST", "/payment/refunds", "admin", fixtures.buyerJwt],
+    ["GET", "/payments/my", "user", null],
+    ["GET", "/admin/payments", "admin", fixtures.buyerJwt],
+    ["POST", "/ai/assistant", "user", null],
+    ["GET", "/user/stats", "user", null],
+    ["GET", "/operator/stats", "operator", fixtures.buyerJwt],
+    ["GET", "/admin/stats", "admin", fixtures.buyerJwt],
+  ];
+
+  const tokenFor = {
+    user: fixtures.buyerJwt,
+    operator: fixtures.operatorJwt,
+    admin: fixtures.adminJwt,
+  };
+
+  // fetch() refuses a body on GET/HEAD - only send one where it applies.
+  const payload = (method) => (method === "GET" ? {} : { body: dummy });
+
+  // One test per access level keeps the output readable while still
+  // covering every row of the table.
+  for (const access of ["public", "user", "operator", "admin"]) {
+    const rows = routes.filter((r) => r[2] === access);
+    await test(`matrix [${access}]: ${rows.length} routes gate correctly`, async () => {
+      for (const [method, path, , wrongToken] of rows) {
+        const tag = `${method} ${path}`;
+
+        // 1. no token
+        const anon = await api(method, path, payload(method));
+        if (access === "public") {
+          assert(anon.status !== 401 && anon.status !== 403, `${tag}: public route gated (${anon.status})`);
+        } else {
+          assertEq(anon.status, 401, `${tag} without token`);
+        }
+
+        // 2. wrong role (only where a distinct wrong role exists)
+        if (wrongToken) {
+          const wrong = await api(method, path, { token: wrongToken, ...payload(method) });
+          assertEq(wrong.status, 403, `${tag} with the wrong role`);
+        }
+
+        // 3. correct role passes the gate
+        if (access !== "public") {
+          const okRes = await api(method, path, { token: tokenFor[access], ...payload(method) });
+          assert(
+            okRes.status !== 401 && okRes.status !== 403,
+            `${tag} with ${access} token was gated (${okRes.status})`
+          );
+        }
+      }
+    });
+  }
+
+  await test("matrix: the Stripe webhook is reachable with NO token (signature is the auth)", async () => {
+    const res = await fetch(`${BASE}/payment/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    // 400 = signature rejected; the point is it is NOT 401/403.
+    assertEq(res.status, 400, "signature check, not an auth gate");
+  });
+
+  await test("matrix: unknown API paths are 404 in the standard error shape", async () => {
+    const { status, data } = await api("GET", "/definitely-not-a-route");
+    assertEq(status, 404, "status");
+    assertEq(data.success, false, "success shape");
+    assert(typeof data.message === "string" && data.message.length > 0, "message present");
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -2316,6 +2428,7 @@ async function main() {
     await sectionPayments(fixtures);
     await sectionAi(fixtures);
     await sectionStats(fixtures);
+    await sectionMatrix(fixtures);
     // (all sections landed - see the section list above)
   } finally {
     await mongoose.disconnect().catch(() => {});
