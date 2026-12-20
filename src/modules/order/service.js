@@ -28,7 +28,7 @@ function startOfTodayUTC() {
 }
 
 /** Stable public shape for the client's Order type. */
-function publicOrder(doc) {
+export function publicOrder(doc) {
   if (!doc) return null;
   return {
     _id: String(doc._id),

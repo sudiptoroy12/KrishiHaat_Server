@@ -25,6 +25,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const PORT = process.env.TEST_PORT || 5055;
 const BASE = `http://127.0.0.1:${PORT}/api`;
+// Secrets the spawned server uses for the mock Stripe - the test process
+// must sign webhook payloads with the SAME secret.
+const MOCK_STRIPE_KEY = "sk_test_mock_key_for_offline_tests";
+const MOCK_WEBHOOK_SECRET = "whsec_test_mock_secret";
 
 /* ------------------------------------------------------------------ */
 /* Tiny test harness                                                   */
@@ -111,7 +115,7 @@ function parseStripeBody(body, contentType) {
 
 async function startMockStripe() {
   const sessions = new Map(); // id -> session object (mutable by tests)
-  const control = { failNextCreates: 0 };
+  const control = { failNextCreates: 0, failNextRefunds: 0 };
 
   const server = http.createServer((req, res) => {
     let body = "";
@@ -142,6 +146,8 @@ async function startMockStripe() {
           object: "checkout.session",
           status: "open",
           payment_status: "unpaid", // tests flip this to "paid" pre-webhook
+          payment_intent: `pi_test_${Math.random().toString(36).slice(2, 14)}${Date.now().toString(36)}`,
+          payment_method_types: ["card"],
           amount_total: Number(priceData.unit_amount) || 0, // echo: our server sent it
           currency: priceData.currency ?? "bdt",
           metadata: payload.metadata ?? {},
@@ -168,6 +174,10 @@ async function startMockStripe() {
 
       // POST /v1/refunds (admin refund flow)
       if (req.method === "POST" && url.pathname === "/v1/refunds") {
+        if (control.failNextRefunds > 0) {
+          control.failNextRefunds -= 1;
+          return send(500, { error: { message: "mock: induced refund failure" } });
+        }
         return send(200, {
           id: `re_test_${Math.random().toString(36).slice(2, 14)}`,
           object: "refund",
@@ -199,7 +209,7 @@ function stopMockStripe() {
 }
 
 /** Sign a payload exactly like Stripe does (local HMAC - offline). */
-function signWebhook(payload, secret = env.STRIPE_WEBHOOK_SECRET) {
+function signWebhook(payload, secret = MOCK_WEBHOOK_SECRET) {
   return Stripe.webhooks.generateTestHeaderString({ payload, secret });
 }
 
@@ -217,8 +227,8 @@ async function startServer() {
       PORT: String(PORT),
       NODE_ENV: "test",
       // Point the Stripe SDK at the local mock (documented override).
-      STRIPE_SECRET_KEY: "sk_test_mock_key_for_offline_tests",
-      STRIPE_WEBHOOK_SECRET: "whsec_test_mock_secret",
+      STRIPE_SECRET_KEY: MOCK_STRIPE_KEY,
+      STRIPE_WEBHOOK_SECRET: MOCK_WEBHOOK_SECRET,
       STRIPE_API_HOST: "127.0.0.1",
       STRIPE_API_PORT: String(mockStripe.port),
       STRIPE_API_PROTOCOL: "http",
@@ -1485,6 +1495,453 @@ async function sectionOrders(fixtures) {
   });
 }
 
+async function sectionPayments(fixtures) {
+  console.log("\n[payments: webhook truth, session lookup, refunds]");
+  const db = mongoose.connection.getClient().db();
+
+  // Mock helpers -----------------------------------------------------
+  const sessionFor = (orderId) =>
+    [...mockStripe.sessions.values()].find((s) => s.metadata?.orderId === orderId);
+
+  const sessionEvent = (type, eventId, session) => ({
+    id: eventId,
+    object: "event",
+    type,
+    data: { object: session },
+  });
+
+  async function postWebhook(payload, secret) {
+    const bodyStr = JSON.stringify(payload);
+    const sig = signWebhook(bodyStr, secret);
+    const res = await fetch(`${BASE}/payment/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "stripe-signature": sig },
+      body: bodyStr,
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      /* non-JSON */
+    }
+    return { status: res.status, data };
+  }
+
+  // Setup: three more orders for the webhook scenarios (C oversell,
+  // D expired, E async-failed). A and B are the orders from Step 6.
+  await test("setup: orders C (90kg), D (6kg), E (7kg) for webhook cases", async () => {
+    const mk = async (quantityKg) => {
+      const { status, data } = await api("POST", "/orders", {
+        token: fixtures.buyerJwt,
+        body: {
+          batchId: fixtures.orderBatchId,
+          quantityKg,
+          phone: "01711111111",
+          district: "Dhaka",
+          address: "12 Kalabagan Road",
+        },
+      });
+      assertEq(status, 201, `order ${quantityKg}kg create`);
+      return data.order._id;
+    };
+    fixtures.orderCId = await mk(90);
+    fixtures.orderDId = await mk(6);
+    fixtures.orderEId = await mk(7);
+  });
+
+  await test("POST /payment/webhook without a signature is 400", async () => {
+    const res = await fetch(`${BASE}/payment/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assertEq(res.status, 400, "status");
+    const data = await res.json();
+    assert(String(data.message).toLowerCase().includes("signature"), `message: ${data.message}`);
+  });
+
+  await test("POST /payment/webhook with a wrong secret is 400", async () => {
+    const payload = sessionEvent("checkout.session.completed", "evt_bad_sig", {
+      id: "cs_test_whatever",
+    });
+    const { status, data } = await postWebhook(payload, "whsec_wrong_secret");
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("signature"), `message: ${data.message}`);
+  });
+
+  await test("checkout.session.completed confirms order A + atomic decrement", async () => {
+    const session = sessionFor(fixtures.buyerOrderId);
+    assert(session, "session A missing");
+    session.payment_status = "paid"; // simulate Stripe capture
+
+    const { status, data } = await postWebhook(
+      sessionEvent("checkout.session.completed", "evt_completed_a", session)
+    );
+    assertEq(status, 200, "status");
+    assertEq(data.handled, "confirmed", "handled");
+
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.buyerOrderId) });
+    assertEq(order.status, "confirmed", "order status");
+    assertEq(order.paymentStatus, "paid", "order paymentStatus");
+
+    const batch = await db.collection("batches").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) });
+    assertEq(batch.availableKg, 90, "availableKg 100 - 10 (atomic, R4)");
+
+    const row = await db.collection("payments").findOne({ sessionId: session.id });
+    assert(row, "payment row missing");
+    assertEq(row.status, "VALID", "row status");
+    assertEq(row.amount, 1250, "amount = session.amount_total / 100");
+    assertEq(row.currency, "bdt", "currency");
+    assertEq(row.stripeEventId, "evt_completed_a", "event id claimed");
+    assertEq(row.buyerEmail, "buyer@test.com", "buyerEmail copied");
+    assertEq(row.operatorEmail, "op@test.com", "operatorEmail copied");
+    assertEq(row.cropName, "Aman Paddy", "cropName copied");
+    assertEq(row.tranId, fixtures.buyerOrderTranId, "tranId linked");
+    assert(String(row.paymentIntentId).startsWith("pi_"), `paymentIntentId: ${row.paymentIntentId}`);
+    assert(row.createdAt, "createdAt set by upsert");
+    fixtures.orderASessionId = session.id;
+  });
+
+  await test("duplicate delivery of the SAME event is a no-op (event-id guard)", async () => {
+    const session = sessionFor(fixtures.buyerOrderId);
+    const { status, data } = await postWebhook(
+      sessionEvent("checkout.session.completed", "evt_completed_a", session)
+    );
+    assertEq(status, 200, "status");
+    assertEq(data.skipped, "duplicate event", "skipped");
+
+    const batch = await db.collection("batches").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) });
+    assertEq(batch.availableKg, 90, "no second decrement");
+    const rows = await db.collection("payments").find({ sessionId: session.id }).toArray();
+    assertEq(rows.length, 1, "still one row");
+  });
+
+  await test("replay with a NEW event id is also a no-op (state guard)", async () => {
+    const session = sessionFor(fixtures.buyerOrderId);
+    const { status, data } = await postWebhook(
+      sessionEvent("checkout.session.completed", "evt_completed_a_replay", session)
+    );
+    assertEq(status, 200, "status");
+    assertEq(data.skipped, "order already processed", "skipped");
+
+    const batch = await db.collection("batches").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) });
+    assertEq(batch.availableKg, 90, "no decrement");
+    const row = await db.collection("payments").findOne({ sessionId: session.id });
+    assertEq(row.stripeEventId, "evt_completed_a", "original claim kept");
+  });
+
+  await test("amount mismatch -> NO confirmation, no row (manual review)", async () => {
+    const session = sessionFor(fixtures.buyerOrderId2);
+    assert(session, "session B missing");
+    session.payment_status = "paid";
+    session.amount_total = session.amount_total + 100; // tamper
+
+    const { status, data } = await postWebhook(
+      sessionEvent("checkout.session.completed", "evt_completed_b", session)
+    );
+    assertEq(status, 200, "status (200 so Stripe stops retrying)");
+    assertEq(data.skipped, "amount mismatch", "skipped");
+
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.buyerOrderId2) });
+    assertEq(order.status, "pending", "order untouched");
+    assertEq(order.paymentStatus, "unpaid", "paymentStatus untouched");
+    const rows = await db.collection("payments").find({ sessionId: session.id }).toArray();
+    assertEq(rows.length, 0, "no payment row written");
+    const batch = await db.collection("batches").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) });
+    assertEq(batch.availableKg, 90, "stock untouched");
+  });
+
+  await test("oversell loser: guard fails -> cancelled + refund_pending (Challenge 4)", async () => {
+    // Simulate a concurrent winner consuming the remaining 90 kg first.
+    await db.collection("batches").updateOne(
+      { _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) },
+      { $inc: { availableKg: -90 } }
+    );
+    const session = sessionFor(fixtures.orderCId);
+    session.payment_status = "paid";
+
+    const { status, data } = await postWebhook(
+      sessionEvent("checkout.session.completed", "evt_completed_c", session)
+    );
+    assertEq(status, 200, "status");
+    assertEq(data.handled, "refund_pending", "handled");
+
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderCId) });
+    assertEq(order.status, "cancelled", "loser order cancelled");
+    assertEq(order.paymentStatus, "refund_pending", "enters the refund flow (9.4)");
+
+    const batch = await db.collection("batches").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) });
+    assertEq(batch.availableKg, 0, "never goes negative");
+
+    const row = await db.collection("payments").findOne({ sessionId: session.id });
+    assertEq(row.status, "VALID", "VALID row kept for the refund");
+    assertEq(row.refundStatus, "none", "awaiting admin");
+    fixtures.orderCSessionId = session.id;
+    fixtures.orderCPaymentIntent = row.paymentIntentId;
+  });
+
+  await test("checkout.session.expired -> order failed + CANCELLED row", async () => {
+    const session = sessionFor(fixtures.orderDId); // still unpaid in the mock
+    const { status, data } = await postWebhook(
+      sessionEvent("checkout.session.expired", "evt_expired_d", session)
+    );
+    assertEq(status, 200, "status");
+    assertEq(data.handled, "expired", "handled");
+
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderDId) });
+    assertEq(order.status, "failed", "order failed");
+    assertEq(order.paymentStatus, "unpaid", "nothing was captured");
+
+    const row = await db.collection("payments").findOne({ sessionId: session.id });
+    assertEq(row.status, "CANCELLED", "CANCELLED row");
+    assertEq(row.amount, 770, "amount = 6*120 + 50");
+  });
+
+  await test("checkout.session.async_payment_failed -> order failed + FAILED row", async () => {
+    const session = sessionFor(fixtures.orderEId);
+    const { status, data } = await postWebhook(
+      sessionEvent("checkout.session.async_payment_failed", "evt_async_e", session)
+    );
+    assertEq(status, 200, "status");
+    assertEq(data.handled, "async_payment_failed", "handled");
+
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderEId) });
+    assertEq(order.status, "failed", "order failed");
+
+    const row = await db.collection("payments").findOne({ sessionId: session.id });
+    assertEq(row.status, "FAILED", "FAILED row");
+    assertEq(row.amount, 890, "amount = 7*120 + 50");
+  });
+
+  await test("unhandled event types answer 200 and are ignored", async () => {
+    const { status, data } = await postWebhook({
+      id: "evt_unknown_1",
+      object: "event",
+      type: "invoice.paid",
+      data: { object: { id: "in_1" } },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.handled, "ignored", "handled");
+  });
+
+  await test("GET /payment/session - display-only success page data (owner)", async () => {
+    const before = await db.collection("payments").countDocuments();
+    const batchBefore = await db.collection("batches").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) });
+
+    const { status, data } = await api(
+      "GET",
+      `/payment/session?session_id=${fixtures.orderASessionId}`,
+      { token: fixtures.buyerJwt }
+    );
+    assertEq(status, 200, "status");
+    assertEq(data.session.payment_status, "paid", "session payment_status");
+    assertEq(data.session.amount_total, 125000, "session amount_total");
+    assertEq(data.order.tranId, fixtures.buyerOrderTranId, "order tranId");
+    assertEq(data.order.status, "confirmed", "order status");
+
+    // Never mutates - only the webhook writes.
+    const after = await db.collection("payments").countDocuments();
+    const batchAfter = await db.collection("batches").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderBatchId) });
+    assertEq(after, before, "no payment rows written");
+    assertEq(batchAfter.availableKg, batchBefore.availableKg, "stock untouched");
+  });
+
+  await test("GET /payment/session access matrix", async () => {
+    assertEq(
+      (await api("GET", `/payment/session?session_id=${fixtures.orderASessionId}`)).status,
+      401,
+      "no token"
+    );
+    assertEq((await api("GET", "/payment/session", { token: fixtures.buyerJwt })).status, 400, "missing session_id");
+    // another user's session is never visible (existence hidden)
+    assertEq(
+      (await api("GET", `/payment/session?session_id=${fixtures.orderASessionId}`, { token: fixtures.operatorJwt })).status,
+      404,
+      "other user"
+    );
+    assertEq(
+      (await api("GET", "/payment/session?session_id=cs_test_does_not_exist", { token: fixtures.buyerJwt })).status,
+      404,
+      "unknown session"
+    );
+  });
+
+  await test("POST /payment/refunds access + validation matrix", async () => {
+    assertEq((await api("POST", "/payment/refunds", { body: {} })).status, 401, "no token");
+    assertEq(
+      (await api("POST", "/payment/refunds", { token: fixtures.buyerJwt, body: { orderId: fixtures.orderCId } })).status,
+      403,
+      "buyer"
+    );
+    assertEq(
+      (await api("POST", "/payment/refunds", { token: fixtures.adminJwt, body: {} })).status,
+      400,
+      "missing orderId"
+    );
+    assertEq(
+      (await api("POST", "/payment/refunds", {
+        token: fixtures.adminJwt,
+        body: { orderId: "000000000000000000000000" },
+      })).status,
+      404,
+      "unknown order"
+    );
+    // order A is confirmed/paid - not refundable
+    const paid = await api("POST", "/payment/refunds", {
+      token: fixtures.adminJwt,
+      body: { orderId: fixtures.buyerOrderId },
+    });
+    assertEq(paid.status, 400, "paid order");
+    assert(String(paid.data.message).includes("refund_pending"), `message: ${paid.data.message}`);
+  });
+
+  await test("admin refund: induced Stripe failure records refundStatus failed (502)", async () => {
+    mockStripe.control.failNextRefunds = 10; // out-retry the SDK's 2 retries
+    let result;
+    try {
+      result = await api("POST", "/payment/refunds", {
+        token: fixtures.adminJwt,
+        body: { orderId: fixtures.orderCId },
+      });
+    } finally {
+      mockStripe.control.failNextRefunds = 0;
+    }
+    assertEq(result.status, 502, "status");
+    const row = await db.collection("payments").findOne({ sessionId: fixtures.orderCSessionId });
+    assertEq(row.refundStatus, "failed", "failure recorded for retry (9.4)");
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderCId) });
+    assertEq(order.paymentStatus, "refund_pending", "order stays refund_pending");
+  });
+
+  await test("admin refund retry succeeds -> refundStatus pending + refund id", async () => {
+    const { status, data } = await api("POST", "/payment/refunds", {
+      token: fixtures.adminJwt,
+      body: { orderId: fixtures.orderCId },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.payment.refundStatus, "pending", "refundStatus");
+    assert(String(data.payment.stripeRefundId).startsWith("re_"), `refund id: ${data.payment.stripeRefundId}`);
+    assertEq(data.payment.amount, 10850, "amount from the order document (90*120+50)");
+
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderCId) });
+    assertEq(order.paymentStatus, "refund_pending", "until the webhook lands");
+
+    // second attempt while pending is refused
+    const again = await api("POST", "/payment/refunds", {
+      token: fixtures.adminJwt,
+      body: { orderId: fixtures.orderCId },
+    });
+    assertEq(again.status, 409, "one live refund per payment");
+    fixtures.orderCRefundId = data.payment.stripeRefundId;
+  });
+
+  await test("charge.refunded webhook completes the refund (9.4)", async () => {
+    const payload = {
+      id: "evt_refund_c",
+      object: "event",
+      type: "charge.refunded",
+      data: {
+        object: {
+          id: "ch_test_c",
+          object: "charge",
+          payment_intent: fixtures.orderCPaymentIntent,
+          amount_refunded: 1085000,
+          refunds: {
+            data: [
+              { id: fixtures.orderCRefundId, object: "refund", amount: 1085000, status: "succeeded" },
+            ],
+          },
+          metadata: {},
+        },
+      },
+    };
+    const { status, data } = await postWebhook(payload);
+    assertEq(status, 200, "status");
+    assertEq(data.handled, "charge_refunded", "handled");
+
+    const row = await db.collection("payments").findOne({ sessionId: fixtures.orderCSessionId });
+    assertEq(row.refundStatus, "succeeded", "refundStatus");
+    assertEq(row.refundedAmount, 10850, "refundedAmount = 1085000 / 100");
+    assert(row.refundedAt, "refundedAt set");
+    assertEq(row.stripeEventId, "evt_refund_c", "refund event claimed");
+
+    const order = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.orderCId) });
+    assertEq(order.paymentStatus, "refunded", "order refunded (final)");
+
+    // replay is a no-op
+    const replay = await postWebhook(payload);
+    assertEq(replay.status, 200, "replay status");
+    assertEq(replay.data.skipped, "duplicate event", "replay skipped");
+  });
+
+  await test("GET /payments/my - own history only + status filter", async () => {
+    // foreign row that must never appear
+    const now = new Date();
+    await db.collection("payments").insertOne({
+      orderId: new mongoose.Types.ObjectId(fixtures.buyerOrderId),
+      batchId: new mongoose.Types.ObjectId(fixtures.orderBatchId),
+      tranId: "KH-TEST-FOREIGN-PAY",
+      sessionId: "cs_test_foreign_pay",
+      paymentIntentId: "pi_test_foreign",
+      amount: 999,
+      currency: "bdt",
+      status: "VALID",
+      paymentMethod: "card",
+      refundStatus: "none",
+      stripeRefundId: "",
+      refundedAmount: 0,
+      buyerEmail: "stranger@test.com",
+      operatorEmail: "op@test.com",
+      cropName: "Aman Paddy",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const mine = await api("GET", "/payments/my", { token: fixtures.buyerJwt });
+    assertEq(mine.status, 200, "status");
+    assert(mine.data.payments.length >= 4, `expected >=4 own rows, got ${mine.data.payments.length}`);
+    assert(mine.data.payments.every((p) => p.buyerEmail === "buyer@test.com"), "foreign row leaked");
+    assert(!mine.data.payments.some((p) => p.sessionId === "cs_test_foreign_pay"), "stranger row leaked");
+    assert(mine.data.payments.some((p) => p.status === "VALID"), "VALID row missing");
+    assert(mine.data.payments.some((p) => p.refundStatus === "succeeded"), "refunded row missing");
+
+    const valid = await api("GET", "/payments/my?status=VALID", { token: fixtures.buyerJwt });
+    assertEq(valid.status, 200, "filter status");
+    assert(valid.data.payments.every((p) => p.status === "VALID"), "filter applies");
+
+    const bogus = await api("GET", "/payments/my?status=banana", { token: fixtures.buyerJwt });
+    assertEq(bogus.status, 400, "bogus filter");
+
+    // operator has no payments yet
+    const operatorRows = await api("GET", "/payments/my", { token: fixtures.operatorJwt });
+    assertEq(operatorRows.status, 200, "operator status");
+    assertEq(operatorRows.data.payments.length, 0, "operator has no payments");
+  });
+
+  await test("GET /admin/payments - admin only, status filter, valid revenue", async () => {
+    assertEq((await api("GET", "/admin/payments")).status, 401, "no token");
+    assertEq((await api("GET", "/admin/payments", { token: fixtures.operatorJwt })).status, 403, "operator");
+
+    const all = await api("GET", "/admin/payments", { token: fixtures.adminJwt });
+    assertEq(all.status, 200, "admin");
+    assert(all.data.total >= 5, `expected >=5 rows, got ${all.data.total}`);
+    assert(all.data.payments.some((p) => p.status === "VALID"), "VALID row");
+    assert(all.data.payments.some((p) => p.status === "FAILED"), "FAILED row");
+    assert(all.data.payments.some((p) => p.status === "CANCELLED"), "CANCELLED row");
+    // VALID rows: 1250 (order A) + 999 (isolation fixture, stranger) with
+    // refundStatus none, while the VALID 10850 refund is EXCLUDED (9.4).
+    assertEq(all.data.revenue, 2249, "valid revenue excludes refunded money");
+
+    const cancelled = await api("GET", "/admin/payments?status=CANCELLED", { token: fixtures.adminJwt });
+    assertEq(cancelled.status, 200, "filter status");
+    assert(cancelled.data.payments.every((p) => p.status === "CANCELLED"), "filter applies");
+    assertEq(cancelled.data.payments.length, 1, "exactly one CANCELLED row");
+
+    const bogus = await api("GET", "/admin/payments?status=banana", { token: fixtures.adminJwt });
+    assertEq(bogus.status, 400, "bogus filter");
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -1507,7 +1964,8 @@ async function main() {
     await sectionCrops(fixtures);
     await sectionBatches(fixtures);
     await sectionOrders(fixtures);
-    // future sections: payment, ai, stats
+    await sectionPayments(fixtures);
+    // future sections: ai, stats
   } finally {
     await mongoose.disconnect().catch(() => {});
     await stopServer();
