@@ -1,10 +1,10 @@
 /**
- * Express application (ES Modules) — middleware pipeline and route mounting.
+ * Express application (ES Modules) - middleware pipeline and route mounting.
  * This file only wires things together; business logic lives in modules.
  *
  * Pipeline:
- *   security headers → CORS allowlist → body parsers → request log
- *   → /api routes → 404 → centralized error handler
+ *   security headers -> CORS allowlist -> Stripe webhook raw body -> JSON parsers
+ *   -> request log -> /api routes -> 404 -> centralized error handler
  */
 import express from "express";
 import cors from "cors";
@@ -12,6 +12,7 @@ import cors from "cors";
 import env from "./config/env.js";
 import apiRoutes from "./routes/index.js";
 import requestLogger from "./middlewares/logger.js";
+import securityHeaders from "./middlewares/security.js";
 import notFound from "./middlewares/notFound.js";
 import errorHandler from "./middlewares/errorHandler.js";
 
@@ -22,7 +23,10 @@ app.set("trust proxy", 1);
 // Do not advertise the framework.
 app.disable("x-powered-by");
 
-// CORS — only origins from the CLIENT_URL allowlist may call this API.
+// Hardening headers on every response.
+app.use(securityHeaders);
+
+// CORS - only origins from the CLIENT_URL allowlist may call this API.
 app.use(
   cors({
     origin: env.ALLOWED_ORIGINS,
@@ -32,27 +36,24 @@ app.use(
   })
 );
 
-// Body parsers (JSON for APIs, urlencoded for SSLCommerz callbacks).
+// Stripe webhook needs the RAW body for signature verification
+// (DEVELOPMENT_PLAN.md 9.1) - must be registered BEFORE express.json.
+app.use(
+  "/api/payment/webhook",
+  express.raw({ type: "application/json", limit: "256kb" })
+);
+
+// Body parsers (JSON for APIs, urlencoded for form posts).
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 
-// Request logging (development only).
+// Structured request log (skips health checks).
 app.use(requestLogger);
 
-// Service info.
-app.get("/", (req, res) => {
-  res.json({
-    name: "KrishiHaat API",
-    version: "1.0.0",
-    description: "Farm-to-Home Harvest Pre-Order Platform",
-    health: "/api/health",
-  });
-});
-
-// All API routes.
+// All API endpoints.
 app.use("/api", apiRoutes);
 
-// 404 → centralized error handler.
+// 404 + centralized error handler (must be last).
 app.use(notFound);
 app.use(errorHandler);
 
