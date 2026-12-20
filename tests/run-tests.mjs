@@ -608,6 +608,445 @@ async function sectionCrops(fixtures) {
   });
 }
 
+async function insertOrder(db, overrides = {}) {
+  const now = new Date();
+  const doc = {
+    batchTitle: overrides.batchTitle ?? "Test batch",
+    cropName: overrides.cropName ?? "Himsagar Mango",
+    image: "",
+    harvestDate: now,
+    operatorEmail: overrides.operatorEmail ?? "op@test.com",
+    farmName: "Green Fields",
+    buyerName: "Test Buyer",
+    buyerEmail: overrides.buyerEmail ?? "buyer@test.com",
+    buyerPhone: "01711111111",
+    deliveryAddress: "12 Road",
+    deliveryDistrict: "Dhaka",
+    quantityKg: overrides.quantityKg ?? 40,
+    pricePerKg: 120,
+    deliveryCharge: 50,
+    totalAmount: overrides.totalAmount ?? 4850,
+    status: overrides.status ?? "confirmed",
+    paymentStatus: overrides.paymentStatus ?? "paid",
+    tranId: `KH-TEST-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+    // always an ObjectId, even though the caller passes a string id
+    batchId: new mongoose.Types.ObjectId(overrides.batchId),
+  };
+  const { insertedId } = await db.collection("orders").insertOne(doc);
+  return String(insertedId);
+}
+
+async function sectionBatches(fixtures) {
+  console.log("\n[batches: operator management + public list]");
+  const db = mongoose.connection.getClient().db();
+  const futureDate = new Date(Date.now() + 7 * 86400000).toISOString();
+
+  // Setup: an ACTIVE crop (mango was deactivated in the crop section) and
+  // a second, UNVERIFIED operator for the permission matrix.
+  await test("setup: active crop + unverified operator", async () => {
+    const crop = await api("POST", "/crops", {
+      token: fixtures.adminJwt,
+      body: { name: "Aman Paddy", category: "Rice & Grain", season: "Oct - Dec" },
+    });
+    assertEq(crop.status, 201, "crop create");
+    fixtures.batchCropId = crop.data.crop._id;
+
+    const signup = await signUp({
+      name: "Unverified Op",
+      email: "op2@test.com",
+      password: "Secret1",
+      role: "operator",
+      farmName: "Second Farm",
+    });
+    assertEq(signup.status, 200, "op2 sign-up");
+    const ex = await api("POST", "/auth/token", { token: signup.data.token });
+    assertEq(ex.status, 200, "op2 exchange");
+    fixtures.op2Jwt = ex.data.token;
+    fixtures.op2Id = signup.data.user.id;
+  });
+
+  await test("POST /batches without a token is 401", async () => {
+    const { status } = await api("POST", "/batches", { body: { title: "X" } });
+    assertEq(status, 401, "status");
+  });
+
+  await test("POST /batches with a buyer JWT is 403", async () => {
+    const { status, data } = await api("POST", "/batches", {
+      token: fixtures.buyerJwt,
+      body: { title: "X" },
+    });
+    assertEq(status, 403, "status");
+    assert(String(data.message).includes("Operator"), `message: ${data.message}`);
+  });
+
+  await test("POST /batches with an UNVERIFIED operator is 403 (gate)", async () => {
+    const { status, data } = await api("POST", "/batches", {
+      token: fixtures.op2Jwt,
+      body: { cropId: fixtures.batchCropId, title: "Should fail", district: "Dhaka", harvestDate: futureDate, totalKg: 10, pricePerKg: 10, minOrderKg: 1 },
+    });
+    assertEq(status, 403, "status");
+    assert(String(data.message).toLowerCase().includes("verification"), `message: ${data.message}`);
+  });
+
+  // op2 must pass the verification gate from here on, so later non-owner
+  // tests exercise the OWNERSHIP rule (403 "own batches") instead of the
+  // verification gate.
+  await test("setup: admin verifies op2 for ownership tests", async () => {
+    const { status, data } = await api("PATCH", `/admin/users/${fixtures.op2Id}/verify`, {
+      token: fixtures.adminJwt,
+      body: { isVerified: true },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.user.isVerified, true, "isVerified");
+  });
+
+  await test("POST /batches creates an open batch for the verified operator", async () => {
+    const { status, data } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: {
+        cropId: fixtures.batchCropId,
+        title: "Rajshahi Aman Paddy, early harvest",
+        description: "First-cut paddy",
+        district: "Rajshahi",
+        harvestDate: futureDate,
+        totalKg: 100,
+        pricePerKg: 120,
+        minOrderKg: 5,
+        deliveryCharge: 50,
+        // spoof attempt - must be ignored (R3)
+        operatorEmail: "attacker@evil.com",
+        operatorName: "Hacker",
+        availableKg: 1,
+        status: "delivered",
+      },
+    });
+    assertEq(status, 201, "status");
+    assertEq(data.batch.status, "open", "status forced to open");
+    assertEq(data.batch.availableKg, 100, "availableKg = totalKg");
+    assertEq(data.batch.operatorEmail, "op@test.com", "operatorEmail from token, not body");
+    assertEq(data.batch.operatorName, "Test Operator", "operatorName from account");
+    assertEq(data.batch.cropName, "Aman Paddy", "denormalized cropName");
+    fixtures.batch1Id = data.batch._id;
+  });
+
+  await test("POST /batches with a second batch enables sort checks", async () => {
+    const { status, data } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: {
+        cropId: fixtures.batchCropId,
+        title: "Bogura Wheat offer",
+        district: "Bogura",
+        harvestDate: futureDate,
+        totalKg: 50,
+        pricePerKg: 80,
+        minOrderKg: 10,
+      },
+    });
+    assertEq(status, 201, "status");
+    fixtures.batch2Id = data.batch._id;
+  });
+
+  await test("POST /batches rejects an inactive crop", async () => {
+    const { status } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: { cropId: fixtures.mangoId, title: "Mango batch", district: "Rajshahi", harvestDate: futureDate, totalKg: 10, pricePerKg: 10, minOrderKg: 1 },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("POST /batches rejects an unknown crop (404)", async () => {
+    const { status } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: { cropId: "000000000000000000000000", title: "Ghost batch", district: "Rajshahi", harvestDate: futureDate, totalKg: 10, pricePerKg: 10, minOrderKg: 1 },
+    });
+    assertEq(status, 404, "status");
+  });
+
+  await test("POST /batches rejects a past harvest date", async () => {
+    const { status } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: { cropId: fixtures.batchCropId, title: "Old harvest", district: "Rajshahi", harvestDate: "2020-01-01", totalKg: 10, pricePerKg: 10, minOrderKg: 1 },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("POST /batches rejects minOrderKg > totalKg", async () => {
+    const { status } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: { cropId: fixtures.batchCropId, title: "Bad limits", district: "Rajshahi", harvestDate: futureDate, totalKg: 5, pricePerKg: 10, minOrderKg: 50 },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("POST /batches rejects an unknown district", async () => {
+    const { status } = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: { cropId: fixtures.batchCropId, title: "Nowhere batch", district: "Atlantis", harvestDate: futureDate, totalKg: 10, pricePerKg: 10, minOrderKg: 1 },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("GET /batches returns open batches with pagination shape", async () => {
+    const { status, data } = await api("GET", "/batches");
+    assertEq(status, 200, "status");
+    assert(Array.isArray(data.batches), "batches array");
+    assert(typeof data.total === "number", "total");
+    assertEq(data.page, 1, "page default");
+    assertEq(data.limit, undefined, "limit not echoed"); // shape: batches,total,page,totalPages
+    assert(typeof data.totalPages === "number", "totalPages");
+    assert(data.batches.every((b) => b.status === "open"), "non-open batch leaked to the public");
+    assert(data.batches.some((b) => b._id === fixtures.batch1Id), "batch1 missing");
+  });
+
+  await test("GET /batches?sort=price-asc sorts by price", async () => {
+    const { data } = await api("GET", "/batches?sort=price-asc");
+    const prices = data.batches.map((b) => b.pricePerKg);
+    const sorted = [...prices].sort((a, b) => a - b);
+    assertEq(JSON.stringify(prices), JSON.stringify(sorted), "order");
+  });
+
+  await test("GET /batches rejects a bogus sort", async () => {
+    const { status } = await api("GET", "/batches?sort=cheapest");
+    assertEq(status, 400, "status");
+  });
+
+  await test("GET /batches rejects a bogus category", async () => {
+    const { status } = await api("GET", "/batches?category=Candy");
+    assertEq(status, 400, "status");
+  });
+
+  await test("GET /batches rejects a bogus district", async () => {
+    const { status } = await api("GET", "/batches?district=Atlantis");
+    assertEq(status, 400, "status");
+  });
+
+  await test("GET /batches?search= filters title/cropName", async () => {
+    const { data } = await api("GET", "/batches?search=wheat");
+    assertEq(data.batches.length, 1, "matches");
+    assertEq(data.batches[0]._id, fixtures.batch2Id, "batch2 matched");
+  });
+
+  await test("GET /batches?limit=1&page=2 paginates", async () => {
+    const { data } = await api("GET", "/batches?limit=1&page=2");
+    assertEq(data.page, 2, "page");
+    assert(data.batches.length <= 1, "page size respected");
+    assert(data.totalPages >= data.total, "totalPages = ceil(total/limit)");
+  });
+
+  await test("GET /batches/:id returns details; bad id 400; unknown id 404", async () => {
+    let r = await api("GET", `/batches/${fixtures.batch1Id}`);
+    assertEq(r.status, 200, "found status");
+    assertEq(r.data.batch.title, "Rajshahi Aman Paddy, early harvest", "title");
+    r = await api("GET", "/batches/not-an-id");
+    assertEq(r.status, 400, "malformed id");
+    r = await api("GET", "/batches/000000000000000000000000");
+    assertEq(r.status, 404, "unknown id");
+  });
+
+  await test("GET /batches/mine lists only the caller's batches", async () => {
+    const { status, data } = await api("GET", "/batches/mine", { token: fixtures.operatorJwt });
+    assertEq(status, 200, "status");
+    assert(data.batches.length >= 2, "own batches missing");
+    assert(data.batches.every((b) => b.operatorEmail === "op@test.com"), "foreign batch leaked");
+  });
+
+  await test("GET /batches/mine requires an operator token", async () => {
+    assertEq((await api("GET", "/batches/mine")).status, 401, "no token");
+    assertEq((await api("GET", "/batches/mine", { token: fixtures.buyerJwt })).status, 403, "buyer");
+  });
+
+  await test("PATCH /batches/:id by a non-owner operator is 403", async () => {
+    const { status, data } = await api("PATCH", `/batches/${fixtures.batch1Id}`, {
+      token: fixtures.op2Jwt,
+      body: { title: "Hijacked title" },
+    });
+    assertEq(status, 403, "status");
+    assert(String(data.message).includes("own"), `message: ${data.message}`);
+  });
+
+  await test("PATCH /batches/:id by the owner updates whitelisted fields", async () => {
+    const { status, data } = await api("PATCH", `/batches/${fixtures.batch1Id}`, {
+      token: fixtures.operatorJwt,
+      body: { title: "Rajshahi Aman Paddy, prime harvest", deliveryCharge: 75, operatorEmail: "attacker@evil.com" },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.batch.title, "Rajshahi Aman Paddy, prime harvest", "title");
+    assertEq(data.batch.deliveryCharge, 75, "deliveryCharge");
+    assertEq(data.batch.operatorEmail, "op@test.com", "ownership not transferable");
+  });
+
+  await test("PATCH /batches/:id cannot drop totalKg below sold kg", async () => {
+    // simulate a verified payment that consumed 40 kg (webhook does this)
+    await db.collection("batches").updateOne(
+      { _id: new mongoose.Types.ObjectId(fixtures.batch1Id) },
+      { $inc: { availableKg: -40 } }
+    );
+    const { status, data } = await api("PATCH", `/batches/${fixtures.batch1Id}`, {
+      token: fixtures.operatorJwt,
+      body: { totalKg: 30 },
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).includes("already sold"), `message: ${data.message}`);
+  });
+
+  await test("PATCH /batches/:id raising totalKg keeps sold kg intact", async () => {
+    const { status, data } = await api("PATCH", `/batches/${fixtures.batch1Id}`, {
+      token: fixtures.operatorJwt,
+      body: { totalKg: 150 },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.batch.totalKg, 150, "totalKg");
+    assertEq(data.batch.availableKg, 110, "availableKg = 150 - 40 sold");
+  });
+
+  await test("PATCH /batches/:id with an empty payload is 400", async () => {
+    const { status } = await api("PATCH", `/batches/${fixtures.batch1Id}`, {
+      token: fixtures.operatorJwt,
+      body: { operatorEmail: "attacker@evil.com" },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("status: invalid transition open->delivered is 400", async () => {
+    const { status } = await api("PATCH", `/batches/${fixtures.batch1Id}/status`, {
+      token: fixtures.operatorJwt,
+      body: { status: "delivered" },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("status: open->dispatched syncs confirmed orders", async () => {
+    const orderId = await insertOrder(db, { batchId: fixtures.batch1Id, status: "confirmed", paymentStatus: "paid" });
+    fixtures.order1Id = orderId;
+
+    const { status } = await api("PATCH", `/batches/${fixtures.batch1Id}/status`, {
+      token: fixtures.operatorJwt,
+      body: { status: "dispatched" },
+    });
+    assertEq(status, 200, "status");
+    const o = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(orderId) });
+    assertEq(o.status, "dispatched", "order synced to dispatched");
+  });
+
+  await test("status: dispatched->delivered syncs dispatched orders", async () => {
+    const { status, data } = await api("PATCH", `/batches/${fixtures.batch1Id}/status`, {
+      token: fixtures.operatorJwt,
+      body: { status: "delivered" },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.batch.status, "delivered", "batch status");
+    const o = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(fixtures.order1Id) });
+    assertEq(o.status, "delivered", "order synced to delivered");
+  });
+
+  await test("status: delivered is final (400 on any further change)", async () => {
+    const { status } = await api("PATCH", `/batches/${fixtures.batch1Id}/status`, {
+      token: fixtures.operatorJwt,
+      body: { status: "cancelled" },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("edit after leaving open is 409", async () => {
+    const { status } = await api("PATCH", `/batches/${fixtures.batch1Id}`, {
+      token: fixtures.operatorJwt,
+      body: { title: "Too late" },
+    });
+    assertEq(status, 409, "status");
+  });
+
+  await test("status: open->cancelled cancels orders + refund_pending for paid", async () => {
+    const orderId = await insertOrder(db, { batchId: fixtures.batch2Id, status: "confirmed", paymentStatus: "paid" });
+    const { status } = await api("PATCH", `/batches/${fixtures.batch2Id}/status`, {
+      token: fixtures.operatorJwt,
+      body: { status: "cancelled" },
+    });
+    assertEq(status, 200, "status");
+    const o = await db.collection("orders").findOne({ _id: new mongoose.Types.ObjectId(orderId) });
+    assertEq(o.status, "cancelled", "order cancelled");
+    assertEq(o.paymentStatus, "refund_pending", "paid order enters refund flow");
+  });
+
+  await test("status changes by a non-owner are 403", async () => {
+    const { status } = await api("PATCH", `/batches/${fixtures.batch1Id}/status`, {
+      token: fixtures.op2Jwt,
+      body: { status: "cancelled" },
+    });
+    assertEq(status, 403, "status");
+  });
+
+  await test("DELETE blocked while active orders exist (409)", async () => {
+    const { status, data } = await api("DELETE", `/batches/${fixtures.batch1Id}`, {
+      token: fixtures.operatorJwt,
+    });
+    assertEq(status, 409, "status");
+    assert(String(data.message).includes("active order"), `message: ${data.message}`);
+  });
+
+  await test("DELETE allowed with only non-active orders", async () => {
+    const create = await api("POST", "/batches", {
+      token: fixtures.operatorJwt,
+      body: { cropId: fixtures.batchCropId, title: "Disposable batch", district: "Dhaka", harvestDate: futureDate, totalKg: 20, pricePerKg: 90, minOrderKg: 5 },
+    });
+    assertEq(create.status, 201, "create");
+    await insertOrder(db, { batchId: create.data.batch._id, status: "pending", paymentStatus: "unpaid", quantityKg: 5, totalAmount: 450 });
+
+    const { status, data } = await api("DELETE", `/batches/${create.data.batch._id}`, {
+      token: fixtures.operatorJwt,
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.deleted, true, "deleted flag");
+  });
+
+  await test("DELETE by a non-owner is 403; unknown id 404", async () => {
+    let r = await api("DELETE", `/batches/${fixtures.batch1Id}`, { token: fixtures.op2Jwt });
+    assertEq(r.status, 403, "non-owner");
+    r = await api("DELETE", "/batches/000000000000000000000000", { token: fixtures.operatorJwt });
+    assertEq(r.status, 404, "unknown");
+  });
+
+  await test("GET /batches/:id/orders - owner only, with summary", async () => {
+    let r = await api("GET", `/batches/${fixtures.batch1Id}/orders`, { token: fixtures.op2Jwt });
+    assertEq(r.status, 403, "non-owner");
+    r = await api("GET", `/batches/${fixtures.batch1Id}/orders`);
+    assertEq(r.status, 401, "no token");
+
+    r = await api("GET", `/batches/${fixtures.batch1Id}/orders`, { token: fixtures.operatorJwt });
+    assertEq(r.status, 200, "owner");
+    assert(Array.isArray(r.data.orders), "orders array");
+    assertEq(r.data.summary.totalOrders, 1, "totalOrders");
+    assertEq(r.data.summary.kgSold, 40, "kgSold (150 - 110)");
+    assertEq(r.data.summary.kgLeft, 110, "kgLeft");
+    assertEq(r.data.summary.revenue, 4850, "revenue = paid orders' totalAmount");
+    assertEq(r.data.orders[0].buyerEmail, "buyer@test.com", "buyer row");
+    assert(r.data.batch && r.data.batch._id === fixtures.batch1Id, "batch summary present");
+  });
+
+  await test("GET /admin/batches - admin only, status filter", async () => {
+    assertEq((await api("GET", "/admin/batches")).status, 401, "no token");
+    assertEq((await api("GET", "/admin/batches", { token: fixtures.operatorJwt })).status, 403, "operator");
+    const all = await api("GET", "/admin/batches", { token: fixtures.adminJwt });
+    assertEq(all.status, 200, "admin");
+    assert(all.data.batches.some((b) => b._id === fixtures.batch1Id), "delivered batch visible to admin");
+
+    const cancelled = await api("GET", "/admin/batches?status=cancelled", { token: fixtures.adminJwt });
+    assertEq(cancelled.status, 200, "filter status");
+    assert(cancelled.data.batches.every((b) => b.status === "cancelled"), "filter applies");
+    assert(cancelled.data.batches.some((b) => b._id === fixtures.batch2Id), "cancelled batch present");
+  });
+
+  await test("public list hides non-open batches unless status=all", async () => {
+    const def = await api("GET", "/batches");
+    assert(!def.data.batches.some((b) => b._id === fixtures.batch1Id), "delivered leaked by default");
+    const all = await api("GET", "/batches?status=all");
+    assert(all.data.batches.some((b) => b._id === fixtures.batch1Id), "status=all missing delivered");
+    assert(all.data.batches.some((b) => b._id === fixtures.batch2Id), "status=all missing cancelled");
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -626,7 +1065,8 @@ async function main() {
     await sectionProfile(fixtures);
     await sectionAdminUsers(fixtures);
     await sectionCrops(fixtures);
-    // future sections: batch, order, payment, ai, stats
+    await sectionBatches(fixtures);
+    // future sections: order, payment, ai, stats
   } finally {
     await mongoose.disconnect().catch(() => {});
     await stopServer();
