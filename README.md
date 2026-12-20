@@ -17,6 +17,7 @@ cp .env.example .env    # then fill in real values
 npm run dev             # development (nodemon) -> http://localhost:5000
 npm start               # production
 npm test                # full integration suite (spawns the API on :5055)
+npm run seed            # optional: load the demo dataset (see Seed data)
 ```
 
 ## Scripts
@@ -26,6 +27,40 @@ npm test                # full integration suite (spawns the API on :5055)
 | `npm run dev` | Start with hot reload (nodemon) |
 | `npm start` | Start in production mode |
 | `npm test` | Run the integration suite (`tests/run-tests.mjs`) |
+| `npm run seed` | Load the idempotent demo dataset (`seed/seed.js`) |
+
+## Seed data
+
+`npm run seed` loads a realistic demo dataset into the **development**
+database (it refuses to run with `NODE_ENV=production`):
+
+- **6 accounts** - 1 admin, 2 verified operators, 1 unverified operator
+  (exercises the "waiting for admin verification" 403), 2 buyers. All are
+  created through **Better Auth sign-up** (real password hashing, accounts
+  and sessions); the admin/verified flags are then promoted with Mongoose,
+  exactly like the admin endpoints do.
+- **10 crops** covering all 6 categories (Ginger is deactivated on purpose).
+- **11 batches** across every status - `open` (incl. one sold-out batch),
+  `dispatched`, `delivered`, `cancelled` - with
+  `availableKg = totalKg - kg paid for`, the same rule the webhook enforces.
+- **20 sample orders** - paid, `refund_pending`, pending and failed.
+- **17 payment rows** (`VALID`) for the orders whose money was captured.
+
+**Credentials** come only from `SEED_*_EMAIL` / `SEED_*_PASSWORD` variables in
+`.env` (see the `SEED_*` block in `.env.example`). The script fails fast when
+any of them is missing and never prints a password.
+
+**Payment honesty:** seeded payment rows use synthetic session ids
+(`cs_seed_<tranId>`) with **no** `stripeEventId` and **no** `paymentIntentId`.
+They are demo records, not Stripe transactions - refunding one therefore fails
+cleanly with `400 This payment has no payment intent to refund` instead of
+pretending to move money.
+
+**Idempotent:** every row is keyed (email / crop name / batch title / `tranId`
+/ session id) and written with `$setOnInsert`, so running it twice creates
+nothing the second time. The script prints a created/skipped summary and then
+verifies the dataset (counts, statuses, stock, payment consistency) against
+the assignment's requirements.
 
 ## Project structure
 
@@ -39,6 +74,7 @@ src/
                         # rateLimit, errorHandler, notFound
   modules/<feature>/    # crop, batch, order, payment, user, ai, stats
   utils/                # apiError, respond, validate, jwt, tranId, districts
+seed/seed.js            # idempotent demo dataset (npm run seed)
 tests/run-tests.mjs     # plain-Node integration suite (no test framework)
 ```
 
