@@ -451,6 +451,163 @@ async function sectionAdminUsers(fixtures) {
   });
 }
 
+async function sectionCrops(fixtures) {
+  console.log("\n[crops: admin master data]");
+
+  await test("GET /crops is public (no token)", async () => {
+    const { status, data } = await api("GET", "/crops");
+    assertEq(status, 200, "status");
+    assert(Array.isArray(data.crops), "crops array missing");
+  });
+
+  await test("POST /crops without a token is 401", async () => {
+    const { status } = await api("POST", "/crops", { body: { name: "X Mango", category: "Fruit" } });
+    assertEq(status, 401, "status");
+  });
+
+  await test("POST /crops with a buyer JWT is 403", async () => {
+    const { status } = await api("POST", "/crops", {
+      token: fixtures.buyerJwt,
+      body: { name: "X Mango", category: "Fruit" },
+    });
+    assertEq(status, 403, "status");
+  });
+
+  await test("POST /crops creates master data (admin)", async () => {
+    const { status, data } = await api("POST", "/crops", {
+      token: fixtures.adminJwt,
+      body: {
+        name: "Himsagar Mango",
+        category: "Fruit",
+        image: "/images/mango.jpg",
+        season: "May - June",
+        description: "Fibreless aromatic mango",
+      },
+    });
+    assertEq(status, 201, "status");
+    assertEq(data.crop.name, "Himsagar Mango", "name");
+    assertEq(data.crop.isActive, true, "isActive default");
+    fixtures.mangoId = data.crop._id;
+  });
+
+  await test("duplicate crop name is 409", async () => {
+    const { status, data } = await api("POST", "/crops", {
+      token: fixtures.adminJwt,
+      body: { name: "Himsagar Mango", category: "Fruit" },
+    });
+    assertEq(status, 409, "status");
+    assert(String(data.message).includes("already exists"), `message: ${data.message}`);
+  });
+
+  await test("invalid category is 400", async () => {
+    const { status, data } = await api("POST", "/crops", {
+      token: fixtures.adminJwt,
+      body: { name: "Mystery Crop", category: "Candy" },
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("category"), `message: ${data.message}`);
+  });
+
+  await test("PATCH /crops/:id deactivates a crop", async () => {
+    const { status, data } = await api("PATCH", `/crops/${fixtures.mangoId}`, {
+      token: fixtures.adminJwt,
+      body: { isActive: false },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.crop.isActive, false, "isActive");
+  });
+
+  await test("GET /crops?active=true hides inactive crops", async () => {
+    const { status, data } = await api("GET", "/crops?active=true");
+    assertEq(status, 200, "status");
+    assert(!data.crops.some((c) => c._id === fixtures.mangoId), "inactive crop leaked");
+  });
+
+  await test("GET /crops?active=false shows only inactive crops", async () => {
+    const { status, data } = await api("GET", "/crops?active=false");
+    assertEq(status, 200, "status");
+    assert(data.crops.some((c) => c._id === fixtures.mangoId), "inactive crop missing");
+    assert(data.crops.every((c) => c.isActive === false), "active crop leaked");
+  });
+
+  await test("GET /crops?active=bogus is 400", async () => {
+    const { status } = await api("GET", "/crops?active=maybe");
+    assertEq(status, 400, "status");
+  });
+
+  await test("PATCH /crops/:id with a malformed id is 400", async () => {
+    const { status } = await api("PATCH", "/crops/nope", {
+      token: fixtures.adminJwt,
+      body: { season: "Winter" },
+    });
+    assertEq(status, 400, "status");
+  });
+
+  await test("PATCH /crops/:id with a buyer JWT is 403", async () => {
+    const { status } = await api("PATCH", `/crops/${fixtures.mangoId}`, {
+      token: fixtures.buyerJwt,
+      body: { season: "Winter" },
+    });
+    assertEq(status, 403, "status");
+  });
+
+  await test("DELETE unused crop succeeds (admin)", async () => {
+    const make = await api("POST", "/crops", {
+      token: fixtures.adminJwt,
+      body: { name: "Disposable Gourd", category: "Vegetable" },
+    });
+    assertEq(make.status, 201, "create status");
+    const { status, data } = await api("DELETE", `/crops/${make.data.crop._id}`, {
+      token: fixtures.adminJwt,
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.deleted, true, "deleted flag");
+  });
+
+  await test("DELETE crop used by a batch is refused (409)", async () => {
+    const db = mongoose.connection.getClient().db();
+    const now = new Date();
+    const { insertedId } = await db.collection("batches").insertOne({
+      cropId: new mongoose.Types.ObjectId(fixtures.mangoId),
+      cropName: "Himsagar Mango",
+      category: "Fruit",
+      title: "Existing batch",
+      description: "",
+      image: "",
+      district: "Rajshahi",
+      harvestDate: now,
+      totalKg: 100,
+      availableKg: 100,
+      pricePerKg: 120,
+      minOrderKg: 5,
+      deliveryCharge: 50,
+      status: "open",
+      operatorName: "Test Operator",
+      operatorEmail: "op@test.com",
+      farmName: "Green Fields",
+      createdAt: now,
+      updatedAt: now,
+    });
+    fixtures.strayBatchId = String(insertedId);
+
+    const { status, data } = await api("DELETE", `/crops/${fixtures.mangoId}`, {
+      token: fixtures.adminJwt,
+    });
+    assertEq(status, 409, "status");
+    assert(String(data.message).includes("deactivate"), `message: ${data.message}`);
+
+    // keep later sections deterministic
+    await db.collection("batches").deleteOne({ _id: insertedId });
+  });
+
+  await test("DELETE nonexistent crop is 404", async () => {
+    const { status } = await api("DELETE", "/crops/000000000000000000000000", {
+      token: fixtures.adminJwt,
+    });
+    assertEq(status, 404, "status");
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -468,7 +625,8 @@ async function main() {
     await sectionAuth(fixtures);
     await sectionProfile(fixtures);
     await sectionAdminUsers(fixtures);
-    // future sections: crop, batch, order, payment, ai, stats
+    await sectionCrops(fixtures);
+    // future sections: batch, order, payment, ai, stats
   } finally {
     await mongoose.disconnect().catch(() => {});
     await stopServer();
