@@ -346,8 +346,26 @@ export async function getCheckoutSessionForUser(user, sessionId) {
   try {
     session = await retrieveCheckoutSession(sessionId.trim());
   } catch (err) {
-    if (err?.statusCode === 404) throw new ApiError(404, "Checkout session not found");
-    console.error(`[payment] session retrieve failed: ${err.message}`);
+    // Stripe uses resource_missing when the Checkout Session does not exist.
+    const stripeCode = err?.code ?? err?.raw?.code;
+    const stripeStatus = err?.statusCode ?? err?.status;
+
+    if (
+      stripeStatus === 404 ||
+      stripeCode === "resource_missing"
+    ) {
+      throw new ApiError(404, "Checkout session not found");
+    }
+
+    // Log diagnostic information without exposing API credentials.
+    console.error("[payment] Stripe session retrieval failed:", {
+      type: err?.type,
+      code: stripeCode,
+      statusCode: stripeStatus,
+      requestId: err?.requestId,
+      message: err?.message,
+    });
+
     throw new ApiError(502, "Could not reach the payment provider");
   }
 
