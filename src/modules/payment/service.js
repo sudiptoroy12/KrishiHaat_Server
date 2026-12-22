@@ -474,6 +474,7 @@ export async function listMyPayments(user, { status } = {}) {
   return { payments: docs.map(publicPayment), total: docs.length };
 }
 
+
 /** GET /admin/payments?status= - all transactions + valid revenue. */
 export async function listAdminPayments({ status } = {}) {
   const filter = {};
@@ -483,16 +484,28 @@ export async function listAdminPayments({ status } = {}) {
   const [docs, total, revenueAgg] = await Promise.all([
     Payment.find(filter).sort({ createdAt: -1 }).limit(500).lean(),
     Payment.countDocuments(filter),
-    // "Total valid revenue" is a global KPI (plan 13): VALID rows with no
-    // completed refund - refunded money is excluded (plan 9.4).
+    // Refunded money is excluded from valid revenue.
     Payment.aggregate([
       { $match: { status: "VALID", refundStatus: { $ne: "succeeded" } } },
       { $group: { _id: null, revenue: { $sum: "$amount" } } },
     ]),
   ]);
 
+  const payments = await Promise.all(
+    docs.map(async (payment) => {
+      const order = await Order.findById(payment.orderId)
+        .select("paymentStatus")
+        .lean();
+
+      return {
+        ...publicPayment(payment),
+        orderPaymentStatus: order?.paymentStatus ?? "unknown",
+      };
+    })
+  );
+
   return {
-    payments: docs.map(publicPayment),
+    payments,
     total,
     revenue: revenueAgg[0]?.revenue ?? 0,
   };
