@@ -259,6 +259,9 @@ async function startMockGemini() {
         if (control.mode === "server-error") {
           return send(503, { error: { code: 503, message: "overloaded", status: "UNAVAILABLE" } });
         }
+        if (control.mode === "bad-request") {
+          return send(400, { error: { code: 400, message: "mock: invalid request", status: "INVALID_ARGUMENT" } });
+        }
         if (control.failNext > 0) {
           control.failNext -= 1;
           return send(500, { error: { message: "mock: induced failure" } });
@@ -2102,25 +2105,61 @@ async function sectionAi(fixtures) {
     assertEq(admin.status, 200, "admin");
   });
 
-  await test("Gemini quota exhaustion maps to a friendly 429", async () => {
+  await test("Gemini quota exhaustion maps to a friendly 429 (not retried)", async () => {
     mockGemini.control.mode = "quota";
     try {
+      const before = mockGemini.requests.length;
       const { status, data } = await ask({ message: "any batches?" });
       assertEq(status, 429, "status");
       assert(String(data.message).toLowerCase().includes("please wait"), `message: ${data.message}`);
       assert(!String(data.message).toLowerCase().includes("quota"), "no upstream jargon leaked");
+      assertEq(mockGemini.requests.length, before + 1, "429 is NOT retried (exactly one attempt)");
     } finally {
       mockGemini.control.mode = "ok";
     }
   });
 
-  await test("Gemini 5xx maps to a friendly 502", async () => {
+  await test("Gemini 5xx maps to a friendly 502 after retry exhaustion (3 attempts)", async () => {
     mockGemini.control.mode = "server-error";
     try {
+      const before = mockGemini.requests.length;
       const { status, data } = await ask({ message: "any batches?" });
       assertEq(status, 502, "status");
       assert(String(data.success) === "false", "error shape");
       assert(String(data.message).toLowerCase().includes("try again"), `message: ${data.message}`);
+      assertEq(
+        mockGemini.requests.length,
+        before + 3,
+        "exactly 3 total attempts (bounded retries, then give up)"
+      );
+    } finally {
+      mockGemini.control.mode = "ok";
+    }
+  });
+
+  await test("transient Gemini failure is retried and succeeds on the next attempt", async () => {
+    // First attempt fails (500), the retry succeeds - one failure injected.
+    mockGemini.control.failNext = 1;
+    try {
+      const before = mockGemini.requests.length;
+      const { status, data } = await ask({ message: "please recover on retry" });
+      assertEq(status, 200, "status after successful retry");
+      assertEq(data.success, true, "success shape");
+      assert(String(data.reply).startsWith("MOCK REPLY"), `reply: ${data.reply}`);
+      assertEq(mockGemini.requests.length, before + 2, "one failed attempt + one retry");
+    } finally {
+      mockGemini.control.failNext = 0;
+    }
+  });
+
+  await test("Gemini 400 is not retried (exactly one attempt, mapped to 503)", async () => {
+    mockGemini.control.mode = "bad-request";
+    try {
+      const before = mockGemini.requests.length;
+      const { status, data } = await ask({ message: "bad request probe" });
+      assertEq(status, 503, "request/key problem mapped to 503");
+      assert(String(data.message).toLowerCase().includes("temporarily unavailable"), `message: ${data.message}`);
+      assertEq(mockGemini.requests.length, before + 1, "400 is NOT retried (exactly one attempt)");
     } finally {
       mockGemini.control.mode = "ok";
     }

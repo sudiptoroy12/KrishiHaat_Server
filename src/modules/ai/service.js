@@ -11,6 +11,12 @@
  * The Gemini key never leaves the server (R5): the browser calls
  * POST /api/ai/assistant, never Google.
  *
+ * Reliability: transient Gemini failures (5xx - notably 503 UNAVAILABLE
+ * under high demand - and network drops) are retried with bounded
+ * exponential backoff + jitter (max 3 total attempts). 400/401/403/429
+ * are never retried; after the last attempt the existing error mapping
+ * applies unchanged (5xx -> friendly 502, quota -> friendly 429).
+ *
  * NOTE: this module has no model - it only READS batch/crop data and
  * must never create a collection.
  */
@@ -98,6 +104,61 @@ function mapGeminiError(err) {
   return new ApiError(502, "The assistant had a problem - please try again later");
 }
 
+/* ------------------------------------------------------------------ */
+/* Bounded retry for transient Gemini failures (503 UNAVAILABLE etc.)  */
+/* ------------------------------------------------------------------ */
+
+/** Total attempts per request (1 initial + at most 2 retries). */
+const MAX_ATTEMPTS = 3;
+/** Exponential backoff base: delays are 250ms, then 500ms (+ jitter). */
+const RETRY_BASE_MS = 250;
+/** Jitter spread: up to +25% of each delay, so clients don't align. */
+const RETRY_JITTER_RATIO = 0.25;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Retry ONLY what is likely to heal on its own:
+ *  - 5xx (notably 503 UNAVAILABLE - temporary high demand),
+ *  - no status at all (network drop / timeout).
+ * Never: 400/401/403 (request or key problems - retrying cannot help)
+ * and 429 (quota - retrying only makes the free tier worse).
+ */
+function isTransientGeminiError(err) {
+  const status = err?.status ?? err?.statusCode;
+  if (status === undefined) return true;
+  if (status === 429) return false;
+  return status >= 500;
+}
+
+/**
+ * generateContent with bounded retries: max 3 total attempts, exponential
+ * backoff with jitter between attempts. The final error (transient or not)
+ * is rethrown unchanged so mapGeminiError keeps its existing contract.
+ */
+async function generateContentWithRetry(payload) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await getGenAI().models.generateContent(payload);
+    } catch (err) {
+      lastError = err;
+      if (!isTransientGeminiError(err) || attempt === MAX_ATTEMPTS) {
+        throw err;
+      }
+      const backoff = RETRY_BASE_MS * 2 ** (attempt - 1);
+      const delayMs = Math.round(backoff * (1 + Math.random() * RETRY_JITTER_RATIO));
+      console.warn(
+        `[ai] transient Gemini error (attempt ${attempt}/${MAX_ATTEMPTS}), retrying in ${delayMs}ms`
+      );
+      await sleep(delayMs);
+    }
+  }
+  throw lastError; // unreachable - the loop always returns or throws
+}
+
 /**
  * POST /ai/assistant - ask the Harvest Assistant.
  * Request: { message } (plan 13). Response: { reply }.
@@ -115,7 +176,9 @@ export async function askAssistant(body) {
 
   let response;
   try {
-    response = await getGenAI().models.generateContent({
+    // Bounded retries (3 attempts, exponential backoff + jitter) for
+    // transient 5xx / network failures - e.g. Gemini 503 UNAVAILABLE.
+    response = await generateContentWithRetry({
       model: env.GEMINI_MODEL,
       contents: prompt,
       config: { systemInstruction: SYSTEM_INSTRUCTION },

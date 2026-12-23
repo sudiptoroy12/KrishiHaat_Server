@@ -171,8 +171,12 @@ three-part prompt:
 
 Failures are mapped to friendly messages with no upstream jargon: an
 unconfigured key -> `503`, free-tier quota (`429`) -> a "please wait a
-minute" `429`, provider 5xx/network -> `502`. The endpoint is rate-limited
-to 10 requests per minute **per account email** to protect the free tier.
+minute" `429`, provider 5xx/network -> `502`. Transient provider failures
+(notably `503 UNAVAILABLE` under high demand, and network drops) are
+retried with **bounded exponential backoff + jitter — max 3 total
+attempts** — before the `502` mapping applies; `400`/`401`/`403`/`429`
+are never retried. The endpoint is rate-limited to 10 requests per minute
+**per account email** to protect the free tier.
 
 ## Environment
 
