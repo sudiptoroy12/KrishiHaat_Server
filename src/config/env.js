@@ -80,6 +80,11 @@ const env = Object.freeze({
   // Optional API endpoint override - used by the test suite's local Gemini
   // stub (the SDK documents httpOptions.baseUrl for this). Empty = Google.
   GEMINI_BASE_URL: process.env.GEMINI_BASE_URL || "",
+  // Per-attempt Gemini HTTP timeout (ms). Without it the SDK passes
+  // signal: undefined to fetch and a hung provider request waits forever,
+  // which stalled POST /api/ai/assistant (stuck thinking dots). The test
+  // suite lowers this to keep the hang test fast.
+  GEMINI_TIMEOUT_MS: Number(process.env.GEMINI_TIMEOUT_MS) || 10000,
 
   isProduction: (process.env.NODE_ENV || "development") === "production",
 });

@@ -262,6 +262,12 @@ async function startMockGemini() {
         if (control.mode === "bad-request") {
           return send(400, { error: { code: 400, message: "mock: invalid request", status: "INVALID_ARGUMENT" } });
         }
+        if (control.mode === "hang") {
+          // Record the attempt, then never respond: exercises the server's
+          // per-attempt Gemini timeout (the SDK aborts the fetch and the
+          // connection closes from the client side).
+          return;
+        }
         if (control.failNext > 0) {
           control.failNext -= 1;
           return send(500, { error: { message: "mock: induced failure" } });
@@ -314,6 +320,9 @@ async function startServer() {
       // Point the Gemini SDK at the local stub (documented baseUrl override).
       GEMINI_API_KEY: "AIzaMockKeyForOfflineTests",
       GEMINI_BASE_URL: `http://127.0.0.1:${mockGemini.port}/`,
+      // Short per-attempt Gemini timeout so the "hang" test (mock never
+      // responds) finishes in seconds instead of the production 10s/attempt.
+      GEMINI_TIMEOUT_MS: "800",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -2133,6 +2142,44 @@ async function sectionAi(fixtures) {
         "exactly 3 total attempts (bounded retries, then give up)"
       );
     } finally {
+      mockGemini.control.mode = "ok";
+    }
+  });
+
+  await test("Gemini hang (no response) aborted by per-attempt timeout -> bounded 502 in 3 attempts", async () => {
+    // Regression test for the stuck "..." dots: with no timeout anywhere a
+    // hung provider request never settled, so the chat could wait forever.
+    mockGemini.control.mode = "hang";
+    let guard;
+    try {
+      const before = mockGemini.requests.length;
+      const started = Date.now();
+      // Race guard: if the timeout regresses, FAIL loudly instead of
+      // hanging the whole suite.
+      const result = await Promise.race([
+        ask({ message: "slow provider probe" }),
+        new Promise((_, reject) => {
+          guard = setTimeout(
+            () => reject(new Error("assistant request did not settle within 20s")),
+            20000
+          );
+        }),
+      ]);
+      const elapsed = Date.now() - started;
+      assertEq(result.status, 502, "status");
+      assert(
+        String(result.data.message).toLowerCase().includes("try again"),
+        `message: ${result.data.message}`
+      );
+      assertEq(
+        mockGemini.requests.length,
+        before + 3,
+        "exactly 3 timed-out attempts (bounded retries)"
+      );
+      assert(elapsed >= 2000, `gave up after only ${elapsed}ms - timeout did not fire`);
+      assert(elapsed < 20000, `settled in ${elapsed}ms - response not bounded`);
+    } finally {
+      clearTimeout(guard);
       mockGemini.control.mode = "ok";
     }
   });
