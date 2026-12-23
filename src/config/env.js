@@ -23,12 +23,12 @@ const REQUIRED = [
   "STRIPE_SECRET_KEY",
   "STRIPE_WEBHOOK_SECRET",
 ];
-
 const missing = REQUIRED.filter((key) => !process.env[key]);
+
 if (missing.length > 0) {
-  console.error(`\n✖ Missing required environment variables: ${missing.join(", ")}`);
-  console.error("  Fix: copy .env.example to .env in the server folder and fill in the values.\n");
-  process.exit(1);
+  throw new Error(
+    `Missing required environment variables: ${missing.join(", ")}`
+  );
 }
 
 const env = Object.freeze({
