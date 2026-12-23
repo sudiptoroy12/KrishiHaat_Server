@@ -42,7 +42,7 @@ app.use(
 // Ensure MongoDB is connected before database-dependent API requests.
 app.use(async (req, res, next) => {
   // Health checks should remain available during database outages.
-  if (req.path === "/health") {
+  if (req.path === "/api/health") {
     return next();
   }
 
