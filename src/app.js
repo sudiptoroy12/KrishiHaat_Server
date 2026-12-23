@@ -8,6 +8,7 @@
  */
 import express from "express";
 import cors from "cors";
+import { connectDB } from "./config/db.js";
 
 import env from "./config/env.js";
 import apiRoutes from "./routes/index.js";
@@ -37,6 +38,21 @@ app.use(
     credentials: false,
   })
 );
+
+// Ensure MongoDB is connected before database-dependent API requests.
+app.use(async (req, res, next) => {
+  // Health checks should remain available during database outages.
+  if (req.path === "/health") {
+    return next();
+  }
+
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Stripe webhook needs the RAW body for signature verification
 // (DEVELOPMENT_PLAN.md 9.1) - must be registered BEFORE express.json.
