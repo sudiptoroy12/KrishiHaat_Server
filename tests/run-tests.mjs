@@ -11,10 +11,10 @@
  * Sections are added as modules land (user -> crop -> batch -> order ->
  * payment -> ai -> stats).
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import mongoose from "mongoose";
 import Stripe from "stripe";
 
@@ -225,7 +225,7 @@ function signWebhook(payload, secret = MOCK_WEBHOOK_SECRET) {
 let mockGemini = null;
 
 async function startMockGemini() {
-  const control = { mode: "ok", failNext: 0 };
+  const control = { mode: "ok", failNext: 0, hangNext: 0 };
   const requests = []; // captured bodies, so tests can inspect the prompt
 
   const server = http.createServer((req, res) => {
@@ -271,6 +271,13 @@ async function startMockGemini() {
         if (control.failNext > 0) {
           control.failNext -= 1;
           return send(500, { error: { message: "mock: induced failure" } });
+        }
+        if (control.hangNext > 0) {
+          // One-shot hang (unlike control.mode = "hang", which sticks):
+          // records the attempt, then never responds. Lets a test prove a
+          // FAST failure is retried while a TIMEOUT ends the sequence.
+          control.hangNext -= 1;
+          return;
         }
         return send(200, {
           candidates: [
@@ -2062,6 +2069,30 @@ async function sectionAi(fixtures) {
     fixtures.aiBatchId = data.batch._id;
   });
 
+  await test("config defaults: live Gemini model + 20s per-attempt timeout", async () => {
+    // env.js's fallbacks must stay valid for any environment that omits
+    // these vars (e.g. a fresh deployment): Google retired gemini-2.0-flash
+    // (404 "no longer available"), and a 10s default aborted healthy
+    // gemini-3.8-flash calls measured up to ~16s. Empty-string overrides
+    // are NOT overwritten by dotenv, so the child process sees the pure
+    // defaults, not this machine's .env.
+    const envUrl = pathToFileURL(path.join(ROOT, "src/config/env.js")).href;
+    const script =
+      `import(${JSON.stringify(envUrl)})` +
+      `.then((m) => console.log(JSON.stringify({` +
+      ` model: m.default.GEMINI_MODEL, timeout: m.default.GEMINI_TIMEOUT_MS })));`;
+    const res = spawnSync(process.execPath, ["-e", script], {
+      cwd: ROOT,
+      env: { ...process.env, GEMINI_MODEL: "", GEMINI_TIMEOUT_MS: "" },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    assertEq(res.status, 0, `child exited cleanly: ${res.stderr?.slice(0, 300)}`);
+    const parsed = JSON.parse(String(res.stdout).trim());
+    assertEq(parsed.model, "gemini-3.8-flash", "default GEMINI_MODEL is a live model");
+    assertEq(parsed.timeout, 20000, "default GEMINI_TIMEOUT_MS");
+  });
+
   await test("POST /ai/assistant without a token is 401", async () => {
     const { status } = await api("POST", "/ai/assistant", { body: { message: "hi" } });
     assertEq(status, 401, "status");
@@ -2146,9 +2177,12 @@ async function sectionAi(fixtures) {
     }
   });
 
-  await test("Gemini hang (no response) aborted by per-attempt timeout -> bounded 502 in 3 attempts", async () => {
+  await test("Gemini hang (no response) aborted by per-attempt timeout -> bounded 502, no retry", async () => {
     // Regression test for the stuck "..." dots: with no timeout anywhere a
     // hung provider request never settled, so the chat could wait forever.
+    // A timeout already spent the full single-attempt budget, so it must
+    // NOT be retried (three stacked timeouts would outlive the client's
+    // own 40s AbortSignal while a hung provider can only hang again).
     mockGemini.control.mode = "hang";
     let guard;
     try {
@@ -2173,14 +2207,51 @@ async function sectionAi(fixtures) {
       );
       assertEq(
         mockGemini.requests.length,
-        before + 3,
-        "exactly 3 timed-out attempts (bounded retries)"
+        before + 1,
+        "exactly 1 attempt (the timeout ends the retry sequence)"
       );
-      assert(elapsed >= 2000, `gave up after only ${elapsed}ms - timeout did not fire`);
-      assert(elapsed < 20000, `settled in ${elapsed}ms - response not bounded`);
+      assert(elapsed >= 800, `gave up after only ${elapsed}ms - timeout did not fire`);
+      assert(elapsed < 5000, `settled in ${elapsed}ms - response not bounded`);
     } finally {
       clearTimeout(guard);
       mockGemini.control.mode = "ok";
+    }
+  });
+
+  await test("fast failure is retried but a timeout ends the sequence (no stacked waits)", async () => {
+    // attempt 1: fast 500 (transient -> retried). attempt 2: hangs -> the
+    // per-attempt timeout fires and MUST stop the retries. Without that
+    // rule, raising GEMINI_TIMEOUT_MS would let timed-out attempts stack
+    // past the chat client's 40s budget (the original infinite-loading
+    // bug, reborn as a client-side timeout).
+    mockGemini.control.failNext = 1;
+    mockGemini.control.hangNext = 1;
+    let guard;
+    try {
+      const before = mockGemini.requests.length;
+      const started = Date.now();
+      const result = await Promise.race([
+        ask({ message: "fast fail then hang" }),
+        new Promise((_, reject) => {
+          guard = setTimeout(
+            () => reject(new Error("assistant request did not settle within 20s")),
+            20000
+          );
+        }),
+      ]);
+      const elapsed = Date.now() - started;
+      assertEq(result.status, 502, "status");
+      assertEq(
+        mockGemini.requests.length,
+        before + 2,
+        "fast failure retried once, then the timeout stopped the sequence"
+      );
+      assert(elapsed >= 800, "per-attempt timeout fired");
+      assert(elapsed < 6000, `settled in ${elapsed}ms - a third attempt leaked through`);
+    } finally {
+      clearTimeout(guard);
+      mockGemini.control.failNext = 0;
+      mockGemini.control.hangNext = 0;
     }
   });
 

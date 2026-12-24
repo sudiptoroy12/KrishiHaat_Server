@@ -76,7 +76,11 @@ const env = Object.freeze({
 
   // Gemini key stays on the server - never send it to the browser.
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || "",
-  GEMINI_MODEL: process.env.GEMINI_MODEL || "gemini-2.0-flash",
+  // Google RETIRED gemini-2.0-flash (verified 404 NOT_FOUND: "This model
+  // models/gemini-2.0-flash is no longer available"), so the fallback must
+  // be a model that exists - any environment without GEMINI_MODEL would
+  // otherwise fail every assistant request.
+  GEMINI_MODEL: process.env.GEMINI_MODEL || "gemini-3.8-flash",
   // Optional API endpoint override - used by the test suite's local Gemini
   // stub (the SDK documents httpOptions.baseUrl for this). Empty = Google.
   GEMINI_BASE_URL: process.env.GEMINI_BASE_URL || "",
@@ -84,7 +88,12 @@ const env = Object.freeze({
   // signal: undefined to fetch and a hung provider request waits forever,
   // which stalled POST /api/ai/assistant (stuck thinking dots). The test
   // suite lowers this to keep the hang test fast.
-  GEMINI_TIMEOUT_MS: Number(process.env.GEMINI_TIMEOUT_MS) || 10000,
+  // 20s, not 10s: healthy gemini-3.8-flash calls were measured up to ~16s
+  // (and the model occasionally stalls past 45s), so a 10s budget aborted
+  // would-be successes. Paired with the service rule "a timeout ends the
+  // retry sequence", the worst case stays ~31s - inside the chat client's
+  // own 40s AbortSignal budget.
+  GEMINI_TIMEOUT_MS: Number(process.env.GEMINI_TIMEOUT_MS) || 20000,
 
   isProduction: (process.env.NODE_ENV || "development") === "production",
 });

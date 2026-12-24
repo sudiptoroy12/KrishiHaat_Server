@@ -16,6 +16,11 @@
  * exponential backoff + jitter (max 3 total attempts). 400/401/403/429
  * are never retried; after the last attempt the existing error mapping
  * applies unchanged (5xx -> friendly 502, quota -> friendly 429).
+ * A per-attempt TIMEOUT is also never retried: it already consumed the
+ * full single-attempt budget (config/gemini.js httpOptions.timeout), and
+ * retrying it would stack attempts past the chat client's 40s AbortSignal
+ * while a hung provider can only hang again. Fast failures still get all
+ * three attempts.
  *
  * NOTE: this module has no model - it only READS batch/crop data and
  * must never create a collection.
@@ -134,6 +139,27 @@ function isTransientGeminiError(err) {
 }
 
 /**
+ * True when THIS attempt was cut short by our per-attempt timer
+ * (config/gemini.js httpOptions.timeout). A timeout already spent the
+ * largest single-attempt budget we allow, so retrying it would stack
+ * attempts past the chat client's own 40s AbortSignal - the sequence ends
+ * here and mapGeminiError reports the honest 502. Fast failures (5xx,
+ * network drops) still get the full retry budget.
+ *
+ * Detected from the SDK's raw abort error (the SDK rethrows fetch's
+ * DOMException unchanged) OR from elapsed time, so SDK error-wrapping
+ * changes cannot silently re-enable runaway retries: a response arriving
+ * within the timeout window is a real answer, everything else is a stall.
+ */
+function wasAttemptTimedOut(err, elapsedMs) {
+  const name = err?.name;
+  if (name === "AbortError" || name === "TimeoutError" || name === "APIUserAbortError") {
+    return true;
+  }
+  return elapsedMs >= env.GEMINI_TIMEOUT_MS - 100;
+}
+
+/**
  * generateContent with bounded retries: max 3 total attempts, exponential
  * backoff with jitter between attempts. The final error (transient or not)
  * is rethrown unchanged so mapGeminiError keeps its existing contract.
@@ -141,11 +167,17 @@ function isTransientGeminiError(err) {
 async function generateContentWithRetry(payload) {
   let lastError = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    const startedAt = Date.now();
     try {
       return await getGenAI().models.generateContent(payload);
     } catch (err) {
       lastError = err;
-      if (!isTransientGeminiError(err) || attempt === MAX_ATTEMPTS) {
+      const elapsedMs = Date.now() - startedAt;
+      if (
+        !isTransientGeminiError(err) ||
+        wasAttemptTimedOut(err, elapsedMs) ||
+        attempt === MAX_ATTEMPTS
+      ) {
         throw err;
       }
       const backoff = RETRY_BASE_MS * 2 ** (attempt - 1);
