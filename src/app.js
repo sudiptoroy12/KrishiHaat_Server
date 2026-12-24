@@ -61,6 +61,11 @@ app.use(
   express.raw({ type: "application/json", limit: "256kb" })
 );
 
+// Image uploads arrive as base64 JSON and exceed the 100kb default, so
+// /api/uploads gets its own larger parser FIRST; body-parser skips an
+// already-parsed body, so every other route keeps the tight global limit.
+app.use("/api/uploads", express.json({ limit: "12mb" }));
+
 // Body parsers (JSON for APIs, urlencoded for form posts).
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));

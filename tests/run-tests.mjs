@@ -306,6 +306,96 @@ function stopMockGemini() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Mock ImgBB (offline image uploads)                                  */
+/* ------------------------------------------------------------------ */
+/*
+ * The upload service is pointed here via IMGBB_API_URL, so
+ * POST /api/uploads/image runs fully offline: multipart parsing, key
+ * attachment, URL/base64 handling and error mapping are all exercised
+ * for real against local HTTP. The captured requests record only
+ * booleans/previews - the real IMGBB_API_KEY is never stored or printed.
+ */
+let mockImgBB = null;
+
+function parseMultipartFields(body, contentType) {
+  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType || "");
+  if (!match) return {};
+  const boundary = `--${(match[1] || match[2]).trim()}`;
+  const fields = {};
+  for (const part of body.split(boundary)) {
+    const chunk = part.replace(/^\r\n/, "").replace(/\r\n$/, "");
+    if (!chunk || chunk === "--") continue;
+    const sep = chunk.indexOf("\r\n\r\n");
+    if (sep === -1) continue;
+    const headers = chunk.slice(0, sep);
+    const value = chunk.slice(sep + 4).replace(/\r\n$/, "");
+    const name = /name="([^"]+)"/i.exec(headers)?.[1];
+    if (name) fields[name] = value;
+  }
+  return fields;
+}
+
+async function startMockImgBB() {
+  const control = { mode: "ok" };
+  const requests = []; // { hadKey, looksBase64, looksUrl, hasName } - no secrets
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const url = new URL(req.url, "http://mock");
+      const send = (code, obj) => {
+        res.writeHead(code, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+
+      // POST /1/upload?key=...
+      if (req.method === "POST" && url.pathname === "/1/upload") {
+        const hadKey = (url.searchParams.get("key") ?? "").length > 0;
+        const fields = parseMultipartFields(body, req.headers["content-type"]);
+        const image = fields.image ?? "";
+        requests.push({
+          hadKey,
+          looksBase64: /^[A-Za-z0-9+/=]+$/.test(image) && image.length > 16,
+          looksUrl: /^https?:\/\//.test(image),
+          hasName: typeof fields.name === "string" && fields.name.length > 0,
+        });
+        if (control.mode === "fail") {
+          return send(200, {
+            success: false,
+            error: { message: "mock: upload rejected" },
+          });
+        }
+        const n = requests.length;
+        return send(200, {
+          success: true,
+          data: {
+            url: `https://i.ibb.co/mock-${n}/image.png`,
+            display_url: `https://i.ibb.co/mock-${n}/image.png`,
+          },
+        });
+      }
+
+      return send(404, {
+        success: false,
+        error: { message: `mock: unhandled ${req.method} ${url.pathname}` },
+      });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  mockImgBB = { server, port: server.address().port, requests, control };
+  return mockImgBB;
+}
+
+function stopMockImgBB() {
+  if (mockImgBB) {
+    mockImgBB.server.close();
+    mockImgBB = null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Server lifecycle                                                    */
 /* ------------------------------------------------------------------ */
 let child = null;
@@ -330,6 +420,8 @@ async function startServer() {
       // Short per-attempt Gemini timeout so the "hang" test (mock never
       // responds) finishes in seconds instead of the production 10s/attempt.
       GEMINI_TIMEOUT_MS: "800",
+      // Point the ImgBB service at the local stub (documented override).
+      IMGBB_API_URL: `http://127.0.0.1:${mockImgBB.port}`,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -472,6 +564,68 @@ async function sectionAuth(fixtures) {
     assertEq(doc.isVerified, false, "stored isVerified");
   });
 
+  await test("sign-up stores address + profile image and they survive the exchange", async () => {
+    // The signup form uploads the avatar first (POST /uploads/image), then
+    // sends the ImgBB URL + address in the sign-up payload.
+    const avatarUrl = "https://i.ibb.co/signup-avatar/test.png";
+    const { status, data } = await signUp({
+      name: "Profile Pic",
+      email: "pic@test.com",
+      password: "Secret1",
+      role: "user",
+      district: "Dhaka",
+      phone: "01733333333",
+      address: "7 Lake Road, Dhanmondi, Dhaka",
+      image: avatarUrl,
+    });
+    assertEq(status, 200, "status");
+
+    // Stored server-side (Better Auth writes the users collection directly).
+    const db = mongoose.connection.getClient().db();
+    const doc = await db.collection("users").findOne({ email: "pic@test.com" });
+    assertEq(doc.address, "7 Lake Road, Dhanmondi, Dhaka", "stored address");
+    assertEq(doc.image, avatarUrl, "stored image URL");
+
+    // And visible through the client's real read path: exchange -> GET /profile.
+    const ex = await api("POST", "/auth/token", { token: data.token });
+    assertEq(ex.status, 200, "exchange status");
+    const prof = await api("GET", "/profile", { token: ex.data.token });
+    assertEq(prof.status, 200, "profile status");
+    assertEq(prof.data.user.address, "7 Lake Road, Dhanmondi, Dhaka", "profile address");
+    assertEq(prof.data.user.image, avatarUrl, "profile image");
+  });
+
+  await test("Google social sign-in returns the Google authorize URL (offline)", async () => {
+    // Redirect branch: Better Auth builds the URL without any network I/O,
+    // so this stays fully offline. The browser would navigate to it; the
+    // ID-token branch is exercised by the client (see signInWithGoogle).
+    const { status, data } = await api("POST", "/auth/sign-in/social", {
+      body: { provider: "google", callbackURL: "http://localhost:3000/login" },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.redirect, true, "redirect flag");
+    const raw = String(data.url);
+    // redirect_uri arrives URL-encoded (http%3A%2F%2F...); decode for checks.
+    const url = decodeURIComponent(raw);
+    assert(url.includes("accounts.google.com"), `google host: ${url}`);
+    assert(url.includes("client_id="), "client_id present");
+    assert(url.includes("/api/auth/callback/google"), `callback path: ${url}`);
+    if (env.GOOGLE_CLIENT_SECRET) {
+      assert(
+        !raw.includes(env.GOOGLE_CLIENT_SECRET) && !url.includes(env.GOOGLE_CLIENT_SECRET),
+        "client secret never in a URL"
+      );
+    }
+  });
+
+  await test("social sign-in with an unconfigured provider is 404", async () => {
+    const { status, data } = await api("POST", "/auth/sign-in/social", {
+      body: { provider: "not-configured-provider" },
+    });
+    assertEq(status, 404, "status");
+    assert(typeof data.message === "string" && data.message.length > 0, "message present");
+  });
+
   await test("POST /auth/token exchanges a session for our JWT", async () => {
     const { status, data } = await api("POST", "/auth/token", { token: fixtures.buyerSession });
     assertEq(status, 200, "status");
@@ -565,6 +719,28 @@ async function sectionProfile(fixtures) {
     assert(String(data.message).includes("district"), `message: ${data.message}`);
   });
 
+  await test("PATCH /profile updates the profile image URL", async () => {
+    const avatarUrl = "https://i.ibb.co/profile-avatar/new.png";
+    const { status, data } = await api("PATCH", "/profile", {
+      token: fixtures.buyerJwt,
+      body: { image: avatarUrl },
+    });
+    assertEq(status, 200, "status");
+    assertEq(data.user.image, avatarUrl, "image in response");
+    const db = mongoose.connection.getClient().db();
+    const doc = await db.collection("users").findOne({ email: "buyer@test.com" });
+    assertEq(doc.image, avatarUrl, "image in DB");
+  });
+
+  await test("PATCH /profile rejects a non-URL image", async () => {
+    const { status, data } = await api("PATCH", "/profile", {
+      token: fixtures.buyerJwt,
+      body: { image: "not-a-url" },
+    });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("image"), `message: ${data.message}`);
+  });
+
   await test("PATCH /profile can never touch role/isVerified (R3)", async () => {
     const { status } = await api("PATCH", "/profile", {
       token: fixtures.buyerJwt,
@@ -599,6 +775,64 @@ async function sectionProfile(fixtures) {
       .getClient().db().collection("users").findOne({ email: "op@test.com" });
     assertEq(String(after.name ?? ""), String(before.name ?? ""), "operator name unchanged");
     assertEq(String(after.address ?? ""), String(before.address ?? ""), "operator address unchanged");
+  });
+}
+
+async function sectionUploads(fixtures) {
+  console.log("\n[uploads: ImgBB image host]");
+
+  await test("POST /uploads/image uploads a data URL and returns the hosted URL", async () => {
+    const before = mockImgBB.requests.length;
+    const image = `data:image/png;base64,${Buffer.from("fake-png-bytes").toString("base64")}`;
+    const { status, data } = await api("POST", "/uploads/image", { body: { image } });
+    assertEq(status, 200, "status");
+    assertEq(data.success, true, "success shape");
+    assert(String(data.url).startsWith("https://i.ibb.co/"), `url: ${data.url}`);
+    assertEq(mockImgBB.requests.length, before + 1, "exactly one call to ImgBB");
+    const last = mockImgBB.requests[mockImgBB.requests.length - 1];
+    assertEq(last.hadKey, true, "IMGBB_API_KEY attached to the outbound request");
+    assertEq(last.looksBase64, true, "base64 payload forwarded");
+    // The key must never appear in anything the client can read.
+    assert(
+      !JSON.stringify(data).includes(env.IMGBB_API_KEY),
+      "ImgBB key not exposed in the response"
+    );
+  });
+
+  await test("POST /uploads/image accepts an https URL (ImgBB fetches it)", async () => {
+    const { status, data } = await api("POST", "/uploads/image", {
+      body: { image: "https://example.com/harvest.jpg" },
+    });
+    assertEq(status, 200, "status");
+    assert(String(data.url).startsWith("https://i.ibb.co/"), `url: ${data.url}`);
+    const last = mockImgBB.requests[mockImgBB.requests.length - 1];
+    assertEq(last.looksUrl, true, "URL forwarded as-is");
+  });
+
+  await test("POST /uploads/image rejects a non-image data URL (400)", async () => {
+    const image = `data:text/plain;base64,${Buffer.from("hi").toString("base64")}`;
+    const { status, data } = await api("POST", "/uploads/image", { body: { image } });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("image"), `message: ${data.message}`);
+  });
+
+  await test("POST /uploads/image without an image is 400", async () => {
+    const { status, data } = await api("POST", "/uploads/image", { body: {} });
+    assertEq(status, 400, "status");
+    assert(String(data.message).toLowerCase().includes("image"), `message: ${data.message}`);
+  });
+
+  await test("POST /uploads/image maps an ImgBB failure to a friendly 502", async () => {
+    mockImgBB.control.mode = "fail";
+    try {
+      const { status, data } = await api("POST", "/uploads/image", {
+        body: { image: "https://example.com/x.jpg" },
+      });
+      assertEq(status, 502, "status");
+      assert(String(data.message).includes("try again"), `message: ${data.message}`);
+    } finally {
+      mockImgBB.control.mode = "ok";
+    }
   });
 }
 
@@ -2473,6 +2707,7 @@ async function sectionMatrix(fixtures) {
     ["PATCH", `/admin/users/${fixtures.op2Id}/verify`, "admin", fixtures.buyerJwt],
     ["GET", "/crops", "public", null],
     ["POST", "/crops", "admin", fixtures.buyerJwt],
+    ["POST", "/uploads/image", "public", null],
     ["PATCH", `/crops/${bogusId}`, "admin", fixtures.buyerJwt],
     ["DELETE", `/crops/${bogusId}`, "admin", fixtures.buyerJwt],
     ["GET", "/batches", "public", null],
@@ -2567,6 +2802,8 @@ async function main() {
   console.log(`mock stripe up on :${mockStripe.port}`);
   await startMockGemini();
   console.log(`mock gemini up on :${mockGemini.port}`);
+  await startMockImgBB();
+  console.log(`mock imgbb up on :${mockImgBB.port}`);
   await startServer();
   console.log("server up");
 
@@ -2578,6 +2815,7 @@ async function main() {
     await sectionHealth();
     await sectionAuth(fixtures);
     await sectionProfile(fixtures);
+    await sectionUploads(fixtures);
     await sectionAdminUsers(fixtures);
     await sectionCrops(fixtures);
     await sectionBatches(fixtures);
@@ -2592,6 +2830,7 @@ async function main() {
     await stopServer();
     stopMockStripe();
     stopMockGemini();
+    stopMockImgBB();
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
@@ -2606,5 +2845,6 @@ main().catch(async (err) => {
   console.error(serverLog.join(""));
   await stopServer();
   stopMockStripe();
+  stopMockImgBB();
   process.exit(1);
 });

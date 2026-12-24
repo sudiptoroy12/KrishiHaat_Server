@@ -74,6 +74,14 @@ const env = Object.freeze({
   GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || "",
   GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET || "",
 
+  // ImgBB image hosting - stays on the server. The browser never talks to
+  // ImgBB with this key; uploads go through POST /api/uploads/image which
+  // attaches the key to the OUTBOUND ImgBB request only.
+  IMGBB_API_KEY: process.env.IMGBB_API_KEY || "",
+  // Optional endpoint override - the test suite points this at a local
+  // ImgBB stub so the suite stays offline. Empty = the real ImgBB API.
+  IMGBB_API_URL: process.env.IMGBB_API_URL || "https://api.imgbb.com",
+
   // Gemini key stays on the server - never send it to the browser.
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || "",
   // Google RETIRED gemini-2.0-flash (verified 404 NOT_FOUND: "This model

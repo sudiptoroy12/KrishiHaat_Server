@@ -187,7 +187,14 @@ export async function createBatch(actor, body) {
 
   const title = requireString(body, "title", { min: 3, max: 150 });
   const description = optionalString(body, "description", { max: 2000 }) ?? "";
-  const image = optionalString(body, "image", { max: 2000 }) ?? crop.image ?? "";
+  const bodyImage = optionalString(body, "image", { max: 2000 });
+  if (bodyImage !== undefined && !/^https?:\/\//.test(bodyImage)) {
+    // Uploads go through POST /api/uploads/image (ImgBB); only the
+    // returned http(s) URL may be stored on a batch. The crop fallback
+    // below is exempt - crops may legitimately hold local /images paths.
+    throw new ApiError(400, "Image must be an http(s) URL");
+  }
+  const image = bodyImage ?? crop.image ?? "";
 
   const district = requireString(body, "district", { max: 40 });
   if (!isDistrict(district)) {
@@ -251,7 +258,12 @@ export async function updateBatch(actor, id, body) {
   if (description !== undefined) updates.description = description;
 
   const image = optionalString(body, "image", { max: 2000 });
-  if (image !== undefined) updates.image = image;
+  if (image !== undefined) {
+    if (image && !/^https?:\/\//.test(image)) {
+      throw new ApiError(400, "Image must be an http(s) URL");
+    }
+    updates.image = image;
+  }
 
   const district = optionalString(body, "district", { max: 40 });
   if (district !== undefined) {

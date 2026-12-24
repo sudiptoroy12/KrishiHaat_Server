@@ -75,6 +75,24 @@ export function getAuth() {
     // No client -> no transactions needed (standalone MongoDB friendly).
     database: mongodbAdapter(db, { usePlural: true }),
     emailAndPassword: { enabled: true, minPasswordLength: 6 },
+    // Google sign-in runs BESIDE email/password on the same accounts:
+    //  - accountLinking lets an existing password account sign in with
+    //    Google when the emails match. Without it Better Auth answers
+    //    "account not linked" for every local account, because password
+    //    sign-ups are stored emailVerified:false while Google signs in
+    //    with a verified email (see link-account.mjs gate). Google has
+    //    proven ownership of the address either way, so linking is safe.
+    //  - requireLocalEmailVerified:false is the switch that makes the
+    //    duplicate-email case link instead of erroring (see above).
+    //  - updateUserInfoOnLink stays at its default (false): Google's
+    //    name/image NEVER overwrite the local profile, and roles are
+    //    untouched - linking only adds an `accounts` row.
+    account: {
+      accountLinking: {
+        enabled: true,
+        requireLocalEmailVerified: false,
+      },
+    },
     ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
       ? {
           socialProviders: {

@@ -14,6 +14,7 @@ import { getAuth } from "../config/betterauth.js";
 
 import healthRouter from "./health.js";
 import userRouter from "../modules/user/route.js";
+import uploadRouter from "../modules/upload/route.js";
 import cropRouter from "../modules/crop/route.js";
 import batchRouter from "../modules/batch/route.js";
 import orderRouter from "../modules/order/route.js";
@@ -29,6 +30,10 @@ router.use("/health", healthRouter);
 // User module: POST /api/auth/token, /api/profile, /api/admin/users.
 // Registered before the Better Auth handler so /auth/token is ours (7.3).
 router.use(userRouter);
+
+// Upload module: POST /api/uploads/image (ImgBB) - public by design so
+// sign-up can attach a profile image before an account exists.
+router.use(uploadRouter);
 
 // Better Auth endpoints: /api/auth/* (sign-up, sign-in, get-session, OAuth...).
 // Lazy: 503 until MongoDB is connected, then the instance is memoized.
