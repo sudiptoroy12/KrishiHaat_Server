@@ -56,8 +56,15 @@ app.use(async (req, res, next) => {
 
 // Stripe webhook needs the RAW body for signature verification
 // (DEVELOPMENT_PLAN.md 9.1) - must be registered BEFORE express.json.
+// Both path spellings get the raw parser: the production Stripe endpoint is
+// configured as /api/payments/webhook (plural) while docs, tests and local
+// `stripe listen` use /api/payment/webhook (singular).
 app.use(
   "/api/payment/webhook",
+  express.raw({ type: "application/json", limit: "256kb" })
+);
+app.use(
+  "/api/payments/webhook",
   express.raw({ type: "application/json", limit: "256kb" })
 );
 

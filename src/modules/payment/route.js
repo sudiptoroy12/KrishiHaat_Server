@@ -23,7 +23,11 @@ import * as paymentController from "./controller.js";
 const router = express.Router();
 
 // Signature-verified Stripe callbacks (raw body prepared by app.js).
+// Alias: the production Stripe endpoint is configured as the plural
+// /api/payments/webhook. Both paths run the identical handler, so signature
+// verification, idempotency and payment logic are unchanged.
 router.post("/payment/webhook", paymentController.webhook);
+router.post("/payments/webhook", paymentController.webhook);
 
 // Display-only Checkout session lookup for /payment/success.
 router.get("/payment/session", verifyToken, verifyUser, paymentController.session);

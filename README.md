@@ -126,7 +126,7 @@ All responses use `{ success: true, ... }` on success and
 ### Payments
 | Method | Path | Access |
 | --- | --- | --- |
-| POST | `/api/payment/webhook` | Stripe - **no auth**: `stripe-signature` over the raw body is the authentication; sole writer of payment truth |
+| POST | `/api/payment/webhook` (alias: `/api/payments/webhook`) | Stripe - **no auth**: `stripe-signature` over the raw body is the authentication; sole writer of payment truth |
 | GET | `/api/payment/session?session_id=` | user - display-only success-page lookup (never mutates) |
 | POST | `/api/payment/refunds` | admin - refund a `refund_pending` order |
 | GET | `/api/payments/my?status=` | user |
