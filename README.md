@@ -1,387 +1,617 @@
-# KrishiHaat - Server
+# 🌱 KrishiHaat — Backend API
 
-Express.js + MongoDB (Mongoose) API for the KrishiHaat Farm-to-Home Harvest
-Pre-Order Platform. Written in **JavaScript (ES Modules)** with the feature-based
-modular pattern (Module 57): every feature lives in `src/modules/<feature>/` with
-its own `route -> controller -> service -> model`.
+The backend API for **KrishiHaat**, a Farm-to-Home Harvest Pre-Order Platform that connects farmers directly with buyers.
 
-Payments run through **Stripe Checkout (test mode)**; the browser only ever
-receives a Checkout `url` to redirect to. Payment truth is written exclusively
-by the signature-verified Stripe webhook.
+Built with **Node.js, Express.js, MongoDB, and Mongoose**, the API handles authentication, role-based authorization, crop and harvest batch management, orders, Stripe payments, image uploads, and AI-powered assistance.
 
-- **Live API:** https://krishi-haat-server-henna.vercel.app
-  (`GET /api/health` reports runtime and database state)
-- **Repository:** https://github.com/sudiptoroy12/KrishiHaat_Server
-- **Frontend:** https://krishihaat.vercel.app (see
-  [`../client/README.md`](../client/README.md))
+## 🔗 Live Demo & Repositories
 
-## Quick start
+| Resource | Link |
+|---|---|
+| **Live Client** | https://krishi-haat-client-xi.vercel.app/ |
+| **Backend API** | https://krishi-haat-server-henna.vercel.app/ |
+| **Health Check** | https://krishi-haat-server-henna.vercel.app/api/health |
+| **Client Repository** | https://github.com/sudiptoroy12/KrishiHaat_Client |
+| **Server Repository** | https://github.com/sudiptoroy12/KrishiHaat_Server |
+
+## ✨ Key Features
+
+### 🔐 Authentication & Authorization
+- Better Auth integration with MongoDB.
+- Email and password authentication.
+- Google OAuth integration.
+- JWT session exchange for protected API requests.
+- Role-based authorization: Admin, Operator, and Buyer.
+- Admin-controlled operator verification.
+- Verified operators only can create and manage harvest batches.
+- Secure profile management.
+
+### 🎭 Demo Login
+- Dedicated demo login for Admin, Operator, and Buyer.
+- Uses existing MongoDB accounts.
+- Credentials are configured through backend environment variables.
+- Browser sends only the requested demo role.
+- Authentication uses the existing Better Auth email/password flow.
+- Creates a real Better Auth session and exchanges it for the application's JWT.
+- Role verification and operator verification remain enforced.
+- Rate limiting protects demo login endpoints.
+
+### 🌾 Crop Management
+- Create and update crops.
+- Activate or deactivate crops.
+- Delete crops when no batches reference them.
+- Admin-only management.
+
+### 🛒 Harvest Batch Management
+- Create, update, and delete harvest batches.
+- Search by crop name and batch title.
+- Filter by category and district.
+- Sort by price and harvest date.
+- Server-side pagination.
+- Track total and available kilograms.
+- Manage batch status: Open, Dispatched, Delivered, and Cancelled.
+- Prevent unauthorized operators from managing another operator's batches.
+
+### 📦 Order Management
+- Buyers can reserve upcoming harvests.
+- Server-side price and delivery charge calculation.
+- Personal order history and status filtering.
+- Operator access to buyers and order summaries for their batches.
+- Inventory protection against overselling.
+
+### 💳 Stripe Checkout
+- Stripe Checkout integration in test mode.
+- Server-side order total calculation.
+- Secure webhook signature verification.
+- Atomic inventory updates.
+- Duplicate webhook protection.
+- Payment records and order status synchronization.
+- Admin refund management.
+
+### 🖼️ Image Uploads with ImgBB
+- Upload images directly from the device.
+- Backend ImgBB integration.
+- Returns hosted image URLs.
+- Supports profile, crop, and batch images through the image upload workflow.
+- ImgBB API key remains private on the server.
+
+### 🤖 AI Harvest Assistant
+- Google Gemini integration.
+- Dedicated backend endpoint for the frontend chat.
+- Uses live crop and open harvest batch information.
+- Server-side API key management.
+- Request rate limiting.
+- Friendly error handling and bounded retries.
+
+### 📊 Dashboard Statistics
+- Buyer order and spending statistics.
+- Operator batch, sales, and revenue statistics.
+- Admin platform statistics and revenue overview.
+- MongoDB aggregation pipelines without additional application collections.
+
+## 🧰 Technology Stack
+
+| Layer | Technologies |
+|---|---|
+| Runtime | Node.js |
+| Backend Framework | Express.js |
+| Language | JavaScript (ES Modules) |
+| Database | MongoDB Atlas |
+| ODM | Mongoose |
+| Authentication | Better Auth |
+| Authorization | JWT, Role Middleware |
+| Payments | Stripe Checkout |
+| AI | Google Gemini API |
+| Image Hosting | ImgBB |
+| Security | Helmet, CORS, Rate Limiting |
+| Testing | Node.js Integration Tests |
+| Deployment | Vercel |
+
+## 🚀 Installation & Setup
+
+### Prerequisites
+
+- Node.js 20+
+- npm
+- MongoDB Atlas account or local MongoDB
+- Stripe account
+- Google Gemini API key
+- ImgBB API key (for image uploads)
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/sudiptoroy12/KrishiHaat_Server.git
+```
+
+### 2. Navigate to the project
+
+```bash
+cd KrishiHaat_Server
+```
+
+### 3. Install dependencies
 
 ```bash
 npm install
-cp .env.example .env    # then fill in real values
-npm run dev             # development (nodemon) -> http://localhost:5000
-npm start               # production
-npm test                # full integration suite (spawns the API on :5055)
-npm run seed            # optional: load the demo dataset (see Seed data)
 ```
 
-## Scripts
+### 4. Configure environment variables
 
-| Script | Purpose |
-| --- | --- |
-| `npm run dev` | Start with hot reload (nodemon) |
-| `npm start` | Start in production mode |
-| `npm test` | Run the integration suite (`tests/run-tests.mjs`) |
-| `npm run seed` | Load the idempotent demo dataset (`seed/seed.js`) |
+Create a `.env` file in the server root directory using `.env.example` as a reference.
 
-## Seed data
+```env
+NODE_ENV=development
+PORT=5000
 
-`npm run seed` loads a realistic demo dataset into the **development**
-database (it refuses to run with `NODE_ENV=production`):
+MONGODB_URI=mongodb://127.0.0.1:27017/krishihaat
 
-- **6 accounts** - 1 admin, 2 verified operators, 1 unverified operator
-  (exercises the "waiting for admin verification" 403), 2 buyers. All are
-  created through **Better Auth sign-up** (real password hashing, accounts
-  and sessions); the admin/verified flags are then promoted with Mongoose,
-  exactly like the admin endpoints do.
-- **10 crops** covering all 6 categories (Ginger is deactivated on purpose).
-- **11 batches** across every status - `open` (incl. one sold-out batch),
-  `dispatched`, `delivered`, `cancelled` - with
-  `availableKg = totalKg - kg paid for`, the same rule the webhook enforces.
-- **20 sample orders** - paid, `refund_pending`, pending and failed.
-- **17 payment rows** (`VALID`) for the orders whose money was captured.
+JWT_SECRET=your_jwt_secret
+JWT_EXPIRES_IN=7d
 
-**Credentials** come only from `SEED_*_EMAIL` / `SEED_*_PASSWORD` variables in
-`.env` (see the `SEED_*` block in `.env.example`). The script fails fast when
-any of them is missing and never prints a password.
+BETTER_AUTH_SECRET=your_better_auth_secret
+BETTER_AUTH_URL=http://localhost:5000
+CLIENT_URL=http://localhost:3000
 
-**Payment honesty:** seeded payment rows use synthetic session ids
-(`cs_seed_<tranId>`) with **no** `stripeEventId` and **no** `paymentIntentId`.
-They are demo records, not Stripe transactions - refunding one therefore fails
-cleanly with `400 This payment has no payment intent to refund` instead of
-pretending to move money.
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
 
-**Idempotent:** every row is keyed (email / crop name / batch title / `tranId`
-/ session id) and written with `$setOnInsert`, so running it twice creates
-nothing the second time. The script prints a created/skipped summary and then
-verifies the dataset (counts, statuses, stock, payment consistency) against
-the assignment's requirements.
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+STRIPE_CURRENCY=bdt
 
-## Project structure
+CLIENT_PAYMENT_SUCCESS_URL=http://localhost:3000/payment/success?session_id={CHECKOUT_SESSION_ID}
+CLIENT_PAYMENT_FAIL_URL=http://localhost:3000/payment/fail
+CLIENT_PAYMENT_CANCEL_URL=http://localhost:3000/payment/cancel
 
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_TIMEOUT_MS=20000
+
+IMGBB_API_KEY=
 ```
+
+Use the actual values from your own accounts. Never commit `.env` to GitHub.
+
+### 5. Start the development server
+
+```bash
+npm run dev
+```
+
+The backend runs at:
+
+```text
+http://localhost:5000
+```
+
+Health check:
+
+```text
+http://localhost:5000/api/health
+```
+
+## 📜 Available Scripts
+
+| Command | Description |
+|---|---|
+| `npm install` | Install dependencies |
+| `npm run dev` | Start development server with Nodemon |
+| `npm start` | Start production server |
+| `npm test` | Run backend integration tests |
+| `npm run seed` | Load the demo dataset |
+
+## 📁 Project Structure
+
+```text
 src/
-  server.js             # boot: env -> DB connect -> app.listen
-  app.js                # middleware pipeline + /api mounting
-  config/               # env.js, db.js, betterauth.js, stripe.js, gemini.js
-  routes/index.js       # route registry (health, user, Better Auth, modules)
-  middlewares/          # security, logger, verifyToken, verifyRole,
-                        # rateLimit, errorHandler, notFound
-  modules/<feature>/    # crop, batch, order, payment, user, upload, ai, stats
-  services/             # imgbb.js (server-side image hosting)
-  utils/                # apiError, respond, validate, jwt, tranId, districts
-seed/seed.js            # idempotent demo dataset (npm run seed)
-tests/run-tests.mjs     # plain-Node integration suite (no test framework)
+├── server.js
+├── app.js
+│
+├── config/
+│   ├── env.js
+│   ├── db.js
+│   ├── betterauth.js
+│   ├── stripe.js
+│   └── gemini.js
+│
+├── middlewares/
+│   ├── verifyToken.js
+│   ├── verifyRole.js
+│   ├── rateLimit.js
+│   ├── errorHandler.js
+│   └── notFound.js
+│
+├── modules/
+│   ├── user/
+│   ├── crop/
+│   ├── batch/
+│   ├── order/
+│   ├── payment/
+│   ├── upload/
+│   ├── ai/
+│   └── stats/
+│
+├── services/
+│   └── imgbb.js
+│
+├── routes/
+│   └── index.js
+│
+└── utils/
+
+seed/
+└── seed.js
+
+tests/
+└── run-tests.mjs
 ```
 
-`ai` and `stats` deliberately have **no model** - they only read other
-collections, so the API keeps exactly **5 application collections**
-(`users`, `crops`, `batches`, `orders`, `payments`). Better Auth owns its own
-`accounts` / `sessions` / `verifications` as auth infrastructure.
+The backend uses a feature-based modular architecture. Each feature generally follows:
 
-## Endpoints
+```text
+route → controller → service → model
+```
 
-All responses use `{ success: true, ... }` on success and
-`{ success: false, message }` on failure. `401` = no/invalid token,
-`403` = wrong role or unverified operator.
+The application maintains exactly five main business collections:
 
-### Auth
-| Method | Path | Access |
-| --- | --- | --- |
-| * | `/api/auth/*` | public (Better Auth: register, login, Google, session) |
-| POST | `/api/auth/token` | session holder - exchange session -> our JWT (30 req/min/IP) |
+- `users`
+- `crops`
+- `batches`
+- `orders`
+- `payments`
+
+Better Auth maintains its authentication infrastructure collections separately.
+
+## 🔌 API Endpoints
+
+All API routes are prefixed with `/api`.
+
+Successful responses use a consistent success structure. Errors return a message with the appropriate HTTP status.
+
+### Authentication
+
+| Method | Endpoint | Access |
+|---|---|---|
+| ALL | `/api/auth/*` | Better Auth |
+| POST | `/api/auth/token` | Authenticated Better Auth session |
+| POST | `/api/auth/demo-login` | Public, rate-limited demo login |
 
 ### Crops
-| Method | Path | Access |
-| --- | --- | --- |
-| GET | `/api/crops?active=` | public |
-| POST | `/api/crops` | admin |
-| PATCH | `/api/crops/:id` | admin |
-| DELETE | `/api/crops/:id` | admin (only if no batch uses it) |
 
-### Batches
-| Method | Path | Access |
-| --- | --- | --- |
-| GET | `/api/batches?search=&category=&district=&sort=&page=&limit=&status=` | public (search/filter/sort/pagination) |
-| GET | `/api/batches/:id` | public |
-| GET | `/api/batches/mine` | operator |
-| POST | `/api/batches` | verified operator |
-| PATCH | `/api/batches/:id` | owner operator (only while open) |
-| DELETE | `/api/batches/:id` | owner operator (no active orders) |
-| PATCH | `/api/batches/:id/status` | owner operator (open->dispatched/cancelled, dispatched->delivered) |
-| GET | `/api/batches/:id/orders` | owner operator (buyer list + summary) |
-| GET | `/api/admin/batches?status=` | admin |
+| Method | Endpoint | Access |
+|---|---|---|
+| GET | `/api/crops` | Public |
+| POST | `/api/crops` | Admin |
+| PATCH | `/api/crops/:id` | Admin |
+| DELETE | `/api/crops/:id` | Admin |
+
+### Harvest Batches
+
+| Method | Endpoint | Access |
+|---|---|---|
+| GET | `/api/batches` | Public |
+| GET | `/api/batches/:id` | Public |
+| GET | `/api/batches/mine` | Operator |
+| POST | `/api/batches` | Verified Operator |
+| PATCH | `/api/batches/:id` | Owner Operator |
+| DELETE | `/api/batches/:id` | Owner Operator |
+| PATCH | `/api/batches/:id/status` | Owner Operator |
+| GET | `/api/batches/:id/orders` | Owner Operator |
+| GET | `/api/admin/batches` | Admin |
+
+Supported batch query parameters include:
+
+- `search`
+- `category`
+- `district`
+- `sort`
+- `page`
+- `limit`
+- `status`
 
 ### Orders
-| Method | Path | Access |
-| --- | --- | --- |
-| POST | `/api/orders` | user - server-recomputed `totalAmount` + server-side Checkout Session -> `{ url }` |
-| GET | `/api/orders/my?status=` | user |
-| GET | `/api/orders/:id` | owner (404 for everyone else, admins included) |
+
+| Method | Endpoint | Access |
+|---|---|---|
+| POST | `/api/orders` | Buyer |
+| GET | `/api/orders/my` | Buyer |
+| GET | `/api/orders/:id` | Order Owner |
 
 ### Payments
-| Method | Path | Access |
-| --- | --- | --- |
-| POST | `/api/payment/webhook` (alias: `/api/payments/webhook`) | Stripe - **no auth**: `stripe-signature` over the raw body is the authentication; sole writer of payment truth |
-| GET | `/api/payment/session?session_id=` | user - display-only success-page lookup (never mutates) |
-| POST | `/api/payment/refunds` | admin - refund a `refund_pending` order |
-| GET | `/api/payments/my?status=` | user |
-| GET | `/api/admin/payments?status=` | admin - all transactions + valid revenue |
 
-### Users / profile / admin
-| Method | Path | Access |
-| --- | --- | --- |
-| GET | `/api/profile` | any logged-in |
-| PATCH | `/api/profile` | any logged-in (never email/role/isVerified) |
-| GET | `/api/admin/users?role=` | admin |
-| PATCH | `/api/admin/users/:id/verify` | admin |
+| Method | Endpoint | Access |
+|---|---|---|
+| POST | `/api/payment/webhook` | Stripe signature verification |
+| POST | `/api/payments/webhook` | Stripe signature verification |
+| GET | `/api/payment/session` | Authenticated Buyer |
+| POST | `/api/payment/refunds` | Admin |
+| GET | `/api/payments/my` | Buyer |
+| GET | `/api/admin/payments` | Admin |
 
-### Uploads
-| Method | Path | Access |
-| --- | --- | --- |
-| POST | `/api/uploads/image` | public (30 req/min/IP) - ImgBB proxy for profile/batch images; response contains only the hosted URL, never the key |
+### Profile & Administration
 
-### Stats (aggregation only - no model)
-| Method | Path | Access |
-| --- | --- | --- |
-| GET | `/api/user/stats` | user - total orders, active orders, kg purchased, total spent |
-| GET | `/api/operator/stats` | operator - total/open batches, kg sold, revenue (own batches) |
-| GET | `/api/admin/stats` | admin - users, operators (+pending), batches, revenue + 12-month orders chart |
+| Method | Endpoint | Access |
+|---|---|---|
+| GET | `/api/profile` | Authenticated User |
+| PATCH | `/api/profile` | Authenticated User |
+| GET | `/api/admin/users` | Admin |
+| PATCH | `/api/admin/users/:id/verify` | Admin |
 
-### AI
-| Method | Path | Access |
-| --- | --- | --- |
-| POST | `/api/ai/assistant` | user - Harvest Assistant (10 req/min/user) |
+### Image Uploads
 
-## AI feature: the Harvest Assistant
+| Method | Endpoint | Access |
+|---|---|---|
+| POST | `/api/uploads/image` | Public, rate-limited |
 
-`POST /api/ai/assistant` with `{ "message": "..." }` returns `{ "reply": "..." }`.
+The upload endpoint forwards images to ImgBB and returns the hosted image URL. The API key is never returned to the browser.
 
-The browser always calls **our** endpoint - never Google - so the
-`GEMINI_API_KEY` never leaves the server (R5). The server builds a
-three-part prompt:
+### Dashboard Statistics
 
-1. **System instruction** - a friendly, on-topic KrishiHaat assistant that
-   only recommends from the data provided and stays concise.
-2. **Real platform data** - a compact digest of the current *open* batches
-   (`availableKg > 0`: title, crop, district, harvest date, price/kg, kg
-   available, min order, delivery charge, farm) plus the active crop list,
-   read live from MongoDB. Answers therefore recommend actual batches on
-   this platform rather than generic farming advice.
-3. **The buyer's question.**
+| Method | Endpoint | Access |
+|---|---|---|
+| GET | `/api/user/stats` | Buyer |
+| GET | `/api/operator/stats` | Operator |
+| GET | `/api/admin/stats` | Admin |
 
-Failures are mapped to friendly messages with no upstream jargon: an
-unconfigured key -> `503`, free-tier quota (`429`) -> a "please wait a
-minute" `429`, provider 5xx/network -> `502`. Transient provider failures
-(notably `503 UNAVAILABLE` under high demand, and network drops) are
-retried with **bounded exponential backoff + jitter — max 3 total
-attempts** — before the `502` mapping applies; `400`/`401`/`403`/`429`
-are never retried. The endpoint is rate-limited to 10 requests per minute
-**per account email** to protect the free tier.
+### AI Assistant
 
-## Authentication: Better Auth + JWT
+| Method | Endpoint | Access |
+|---|---|---|
+| POST | `/api/ai/assistant` | Authenticated User |
 
-Two layers (plan 7):
+## 🔐 Demo Login Configuration
 
-1. **Sessions — Better Auth** (`/api/auth/*`, mounted in `routes/index.js`).
-   Email/password sign-up and sign-in (minimum 6 characters, with the extra
-   password rules validated in a `before` hook) plus optional Google
-   sign-in — the Google provider only exists when `GOOGLE_CLIENT_ID` and
-   `GOOGLE_CLIENT_SECRET` are set. The MongoDB adapter runs with
-   `usePlural: true`, so Better Auth owns `users`, `sessions`, `accounts`
-   and `verifications`; **`users` is the same collection the Mongoose
-   `User` model writes** (one user store, never a second), with `role`,
-   `phone`, `district`, `address`, `farmName` and `isVerified` registered
-   through `additionalFields` (defaults: `role: "user"`,
-   `isVerified: false`). Better Auth's `trustedOrigins` is fed from
-   `CLIENT_URL`.
-2. **API authorization — our JWT.** The browser exchanges its Better Auth
-   session for an HS256 JWT via `POST /api/auth/token` (30 req/min/IP).
-   Every protected route then reads `Authorization: Bearer <jwt>`
-   (`middlewares/verifyToken.js`), and `verifyRole` checks the role that was
-   **re-read from MongoDB after verification** — never from the request
-   body. Tokens expire after `JWT_EXPIRES_IN` (default `7d`) and are signed
-   with `JWT_SECRET`.
+KrishiHaat supports three demo roles:
 
-`401` = missing/invalid/expired token (log in again); `403` = valid token
-but wrong role — including an operator still waiting for admin verification.
+| Role | Demo account |
+|---|---|
+| Admin | `admin@gmail.com` |
+| Operator | `operator@gmail.com` |
+| Buyer | `shuvo@gmail.com` |
 
-## Payments: Stripe Checkout (test mode) + webhook
+The accounts must already exist in MongoDB and have the correct database roles. The operator must also be verified.
 
-**Stripe is the approved payment provider — test mode only.** Keys are
-always `sk_test_...` / `whsec_...`; live keys are never used.
+Configure the following variables in the backend `.env` file:
 
-1. **Checkout** — `POST /api/orders` recomputes `totalAmount` server-side
-   from the batch and creates a Checkout Session (`src/config/stripe.js`).
-   The browser only ever receives `{ url }` and redirects to it.
-2. **Return URLs** — Stripe sends the buyer to `CLIENT_PAYMENT_SUCCESS_URL`,
-   `CLIENT_PAYMENT_FAIL_URL` or `CLIENT_PAYMENT_CANCEL_URL`. Each URL must
-   append `?session_id={CHECKOUT_SESSION_ID}` (the success URL especially)
-   so the result page can fetch the session for display — that lookup is
-   read-only and never mutates anything.
-3. **Webhook — the sole writer of payment truth.** Only the
-   signature-verified webhook inserts payment rows, marks orders paid and
-   decrements `availableKg` with a conditional atomic `$inc` (overselling is
-   structurally impossible).
+```env
+DEMO_LOGIN_ENABLED=true
 
-### Webhook setup
+DEMO_ADMIN_EMAIL=admin@gmail.com
+DEMO_OPERATOR_EMAIL=operator@gmail.com
+DEMO_BUYER_EMAIL=shuvo@gmail.com
 
-The same handler is mounted on **both** paths with `express.raw` for
-`application/json` mounted *before* the JSON parser (`src/app.js`), so the
-`stripe-signature` header can be verified against the untouched body:
+DEMO_LOGIN_PASSWORD=your-shared-demo-password
+```
 
-| Environment | Endpoint |
-| --- | --- |
-| Local (`stripe listen`) | `http://localhost:5000/api/payment/webhook` |
-| Production (Stripe Dashboard → Developers → Webhooks) | `https://krishi-haat-server-henna.vercel.app/api/payment/webhook` |
+For accounts with different passwords, use:
 
-- **Local:** run `stripe listen --forward-to localhost:5000/api/payment/webhook`
-  and copy the printed signing secret into `STRIPE_WEBHOOK_SECRET`.
-- **Production:** register the URL above in the Stripe Dashboard and store
-  the endpoint's signing secret in `STRIPE_WEBHOOK_SECRET`. The plural alias
-  `/api/payments/webhook` is served as well, for dashboards configured with
-  that path — whichever the dashboard is configured with, only one URL needs
-  to work.
+```env
+DEMO_ADMIN_PASSWORD=
+DEMO_OPERATOR_PASSWORD=
+DEMO_BUYER_PASSWORD=
+```
 
-Events handled (`src/modules/payment/service.js`):
-`checkout.session.completed` (capture → PAID + stock decrement),
-`checkout.session.async_payment_failed`, `checkout.session.expired`, and
-`charge.refunded` (refund completion). Every other event type is
-acknowledged with `200` and ignored; unexpected processing errors return
-`500` so Stripe retries.
+Individual role passwords override the shared `DEMO_LOGIN_PASSWORD`.
 
-## Gemini AI configuration
+The frontend sends only the requested role to the backend. Passwords and demo credentials remain server-side.
 
-The Harvest Assistant (`POST /api/ai/assistant`) calls Google Gemini through
-`@google/genai` (`src/config/gemini.js`):
+**Important:**
+- Restart the backend after modifying `.env`.
+- Configure the same variables in the production backend environment.
+- Never commit demo passwords to GitHub.
+- Demo login must never bypass Better Auth password verification or database role checks.
 
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `GEMINI_API_KEY` | *(unset)* | Server-only — never sent to the browser. While unset (or still the `your-…` placeholder) the assistant honestly returns `503` instead of leaking jargon. |
-| `GEMINI_MODEL` | `gemini-3.8-flash` | Google retired `gemini-2.0-flash`, so the fallback must be a model that exists. |
-| `GEMINI_TIMEOUT_MS` | `20000` | Per-attempt timeout; a timeout ends the bounded retry sequence (max 3 attempts, exponential backoff + jitter) before the `502` mapping. |
-| `GEMINI_BASE_URL` | *(empty)* | Test-only override — the suite points it at a local stub. Empty = real Google API. |
+## 🔑 Authentication Architecture
 
-Configure at least `GEMINI_API_KEY` in `.env`; everything else has safe
-defaults. The endpoint is additionally rate-limited to 10 requests per minute
-per account email to protect the free tier (see "AI feature" above).
+KrishiHaat uses two authentication layers.
 
-## MongoDB configuration
+1. **Better Auth:** Handles email/password authentication, Google sign-in, account management, and sessions.
+2. **Application JWT:** The client exchanges its Better Auth session through `/api/auth/token` and uses the resulting JWT for protected API requests.
 
-- **`MONGODB_URI` is the only database setting** — a local instance
-  (`mongodb://127.0.0.1:27017/krishihaat`) or a cluster such as MongoDB
-  Atlas. Whatever you use must be reachable from wherever the API runs
-  (Atlas IP allowlist / Vercel network egress).
-- Connection handling lives in `src/config/db.js`: `connectDB()` reuses a
-  warm connection (important on Vercel instances), deduplicates concurrent
-  attempts, and uses a 10s server-selection timeout with a pool of 10.
-  `src/server.js` connects **after** `listen`, so `/api/health` answers even
-  while the database is still retrying; a missing database is fatal in
-  production.
-- Exactly **5 application collections** exist: `users`, `crops`, `batches`,
-  `orders`, `payments`. Better Auth owns its own `accounts` / `sessions` /
-  `verifications`; `ai` and `stats` have no model. **Never add another
-  collection.**
-- `GET /api/health` reports the live state (`database: connected |
-  connecting | disconnected` and the raw `dbReadyState`) — use it to verify
-  the connection after any deploy.
-- `npm run seed` loads the idempotent demo dataset into the **development**
-  database only (see "Seed data" above).
+The backend verifies JWTs and re-reads user roles from MongoDB before granting access.
 
-## Environment
+Access rules:
 
-All configuration lives in `.env` (gitignored). Copy `.env.example` and fill
-in real values. **Never commit or hardcode credentials** - MongoDB, Better
-Auth, JWT, Stripe and Gemini secrets stay on the server only. The client
-`.env.local` holds only `NEXT_PUBLIC_*` values.
+- `401 Unauthorized`: Missing, invalid, or expired authentication.
+- `403 Forbidden`: Authenticated user does not have the required role or operator verification.
 
-| Variable | Required | Notes |
-| --- | --- | --- |
-| `NODE_ENV` | no | `development` / `production` (enables HSTS) |
-| `PORT` | no | default `5000` |
-| `MONGODB_URI` | **yes** | MongoDB connection string |
-| `JWT_SECRET` | **yes** | signs our own JWTs |
-| `JWT_EXPIRES_IN` | no | default `7d` |
-| `BETTER_AUTH_SECRET` | **yes** | Better Auth session secret |
-| `BETTER_AUTH_URL` | no | server base URL, default `http://localhost:5000` |
-| `CLIENT_URL` | **yes** | comma-separated CORS allowlist + Better Auth `trustedOrigins` |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | no | Google login |
-| `STRIPE_SECRET_KEY` | **yes** | `sk_test_...` (test mode only) |
-| `STRIPE_WEBHOOK_SECRET` | **yes** | `whsec_...` from `stripe listen` / Dashboard |
-| `STRIPE_CURRENCY` | no | default `bdt` |
-| `CLIENT_PAYMENT_SUCCESS_URL` | yes* | append `?session_id={CHECKOUT_SESSION_ID}` |
-| `CLIENT_PAYMENT_FAIL_URL` | yes* | |
-| `CLIENT_PAYMENT_CANCEL_URL` | yes* | |
-| `GEMINI_API_KEY` | **yes** | server-only; assistant returns `503` until set |
-| `GEMINI_MODEL` | no | default `gemini-3.8-flash` (Google retired `gemini-2.0-flash`) |
-| `GEMINI_TIMEOUT_MS` | no | per-attempt Gemini timeout (ms), default `20000` |
-| `IMGBB_API_KEY` | no | image hosting for `POST /api/uploads/image`; uploads return `503` until set |
+## 💳 Payment Architecture
 
-`STRIPE_API_HOST/PORT/PROTOCOL` and `GEMINI_BASE_URL` are optional test-only
-endpoint overrides - empty by default, the test suite points them at local
-mocks so the whole checkout, webhook and AI path runs offline.
+Stripe Checkout is used for payment processing.
 
-## Testing
+1. The buyer creates an order.
+2. The backend calculates the total amount using database batch information.
+3. The backend creates a Stripe Checkout Session.
+4. The buyer completes payment through Stripe.
+5. Stripe sends a signed webhook to the backend.
+6. The backend verifies the event and updates payment and order records.
+7. Available batch stock is decremented atomically.
+
+The frontend never determines whether an order is paid.
+
+### Stripe Webhook
+
+Local endpoint:
+
+```text
+http://localhost:5000/api/payment/webhook
+```
+
+Production endpoint:
+
+```text
+https://krishi-haat-server-henna.vercel.app/api/payment/webhook
+```
+
+For local testing:
+
+```bash
+stripe listen --forward-to localhost:5000/api/payment/webhook
+```
+
+Store the generated webhook signing secret in `STRIPE_WEBHOOK_SECRET`.
+
+## 🤖 AI Assistant
+
+The AI assistant uses Google's Gemini API through the backend.
+
+Endpoint:
+
+```text
+POST /api/ai/assistant
+```
+
+Request:
+
+```json
+{
+  "message": "Which mango harvest batches are currently available?"
+}
+```
+
+Response:
+
+```json
+{
+  "reply": "..."
+}
+```
+
+The backend supplies live open-batch and active-crop data to the AI model. The Gemini API key is never exposed to the client.
+
+The endpoint applies account-based rate limiting and handles provider errors with bounded retries.
+
+## 🗄️ MongoDB & Seed Data
+
+The backend uses MongoDB Atlas in production.
+
+The optional seed command:
+
+```bash
+npm run seed
+```
+
+loads the development demo dataset, including users, crops, harvest batches, orders, and payment records.
+
+The seed script is designed to be idempotent and refuses to run in production mode.
+
+**Never run destructive test or seed operations against the production database.**
+
+Use a separate test database for integration testing.
+
+## 🧪 Testing
+
+Run the integration suite:
 
 ```bash
 npm test
 ```
 
-`tests/run-tests.mjs` starts a local mock Stripe and a local Gemini stub,
-spawns the real API on `:5055`, resets the collections, then runs HTTP +
-direct-MongoDB assertions covering: auth/profile/admin users, crops, batch
-management, order rules with server-side math, the Stripe webhook
-(idempotency, oversell prevention, refunds), the AI assistant (prompt
-injection, error mapping, rate limit), dashboard aggregations, and a full
-route/middleware matrix sweep.
+The tests cover:
 
-## Deployment (Vercel)
+- Authentication and authorization.
+- Profile management.
+- Admin user management.
+- Crop CRUD.
+- Batch creation and status transitions.
+- Server-side order calculations.
+- Stripe webhook validation.
+- Duplicate webhook protection.
+- Overselling prevention.
+- Refund handling.
+- AI assistant behavior.
+- Dashboard statistics.
+- Demo login and role verification.
 
-**Live API:** https://krishi-haat-server-henna.vercel.app
-(verify with `GET /api/health` → `"status": "ok"`, `"database": "connected"`).
+The test suite uses an isolated database and local service mocks. Always confirm the test database configuration before running tests.
 
-The API runs as **native Express on Vercel** with zero configuration:
-`vercel.json` contains `{}` (Vercel's Node defaults) and `package.json`
-declares `"main": "src/server.js"`. No code changes are needed between local
-and production — only environment values.
+## 🌐 Deployment on Vercel
 
-1. Import `sudiptoroy12/KrishiHaat_Server` into Vercel.
-2. Set **every required variable** from the Environment table in Project
-   Settings (Production + Preview): `MONGODB_URI`, `JWT_SECRET`,
-   `BETTER_AUTH_SECRET`, `CLIENT_URL`, `STRIPE_SECRET_KEY`,
-   `STRIPE_WEBHOOK_SECRET`, `GEMINI_API_KEY`, plus the three
-   `CLIENT_PAYMENT_*_URL` values pointing at the **deployed** client (each
-   with `?session_id={CHECKOUT_SESSION_ID}` on the success URL).
-   - `CLIENT_URL` must list the deployed frontend origin(s), comma
-     separated — it feeds both the CORS allowlist and Better Auth
-     `trustedOrigins`.
-   - `NODE_ENV=production` enables HSTS.
-3. Deploy, then check `GET /api/health` reports `database: connected`
-   (if not, the Atlas allowlist or `MONGODB_URI` is wrong).
-4. Register the production webhook URL in the Stripe Dashboard and put its
-   signing secret in `STRIPE_WEBHOOK_SECRET` (see "Payments" above).
-5. Point the client's `NEXT_PUBLIC_API_URL` at this deployment.
+Production API:
 
-## Security rules (plan 13)
+https://krishi-haat-server-henna.vercel.app/
 
-- Prices and `totalAmount` are always recomputed server-side from the batch.
-- Roles are read from MongoDB after JWT verification - never from the body.
-- Only the signature-verified webhook can mark an order paid; amounts are
-  re-checked against the Checkout session it re-retrieves from Stripe.
-- `availableKg` changes only through a conditional atomic `$inc` inside the
-  webhook - never read-modify-write, so overselling is impossible.
-- Every user/operator query filters by the JWT email - no cross-user access.
-- Profile updates cannot touch `email`, `role` or `isVerified`.
-- Helmet-style headers, CORS allowlist with credentials off, body size
-  limits, rate limiting on `/api/ai` and the token exchange.
+### Deployment configuration
+
+1. Import the server repository into Vercel.
+2. Configure the required environment variables.
+3. Ensure MongoDB Atlas allows connections from the deployment environment.
+4. Set the production frontend URL in `CLIENT_URL`.
+5. Configure Better Auth trusted origins and Google OAuth where applicable.
+6. Configure Stripe webhook settings.
+7. Configure Gemini and ImgBB API keys.
+8. Configure demo login variables if public demo login is enabled.
+9. Deploy the application.
+10. Verify the API health endpoint.
+
+Health check:
+
+```text
+https://krishi-haat-server-henna.vercel.app/api/health
+```
+
+The database should report a connected state.
+
+### Production Environment Variables
+
+| Variable | Purpose |
+|---|---|
+| `NODE_ENV` | Production environment |
+| `PORT` | Server port |
+| `MONGODB_URI` | MongoDB connection string |
+| `JWT_SECRET` | Application JWT signing secret |
+| `JWT_EXPIRES_IN` | JWT expiration |
+| `BETTER_AUTH_SECRET` | Better Auth secret |
+| `BETTER_AUTH_URL` | Better Auth server URL |
+| `CLIENT_URL` | Frontend CORS/trusted-origin configuration |
+| `GOOGLE_CLIENT_ID` | Google OAuth client ID |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth secret |
+| `STRIPE_SECRET_KEY` | Stripe test-mode secret key |
+| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret |
+| `STRIPE_CURRENCY` | Payment currency |
+| `CLIENT_PAYMENT_SUCCESS_URL` | Successful payment redirect |
+| `CLIENT_PAYMENT_FAIL_URL` | Failed payment redirect |
+| `CLIENT_PAYMENT_CANCEL_URL` | Cancelled payment redirect |
+| `GEMINI_API_KEY` | Gemini API key |
+| `GEMINI_MODEL` | Gemini model |
+| `GEMINI_TIMEOUT_MS` | Gemini request timeout |
+| `IMGBB_API_KEY` | ImgBB image hosting key |
+| `DEMO_LOGIN_ENABLED` | Enable or disable demo login |
+| `DEMO_ADMIN_EMAIL` | Admin demo account email |
+| `DEMO_OPERATOR_EMAIL` | Operator demo account email |
+| `DEMO_BUYER_EMAIL` | Buyer demo account email |
+| `DEMO_LOGIN_PASSWORD` | Shared demo password |
+| `DEMO_ADMIN_PASSWORD` | Optional Admin-specific password |
+| `DEMO_OPERATOR_PASSWORD` | Optional Operator-specific password |
+| `DEMO_BUYER_PASSWORD` | Optional Buyer-specific password |
+
+All private credentials must remain in backend environment variables.
+
+## 🛡️ Security Practices
+
+- Passwords are verified through Better Auth.
+- JWT-protected endpoints verify authentication.
+- Roles are checked against MongoDB.
+- Unverified operators cannot create or manage batches.
+- Prices and order totals are calculated on the server.
+- Only verified Stripe webhooks can confirm successful payments.
+- Atomic inventory updates prevent overselling.
+- Duplicate webhook processing is protected.
+- User-specific queries enforce ownership.
+- Profile updates cannot change email, role, or verification status.
+- API keys and database credentials are never exposed to the client.
+- Rate limiting protects sensitive endpoints.
+- CORS and security headers protect the API.
+
+## 🌱 Project Vision
+
+KrishiHaat aims to create a more transparent agricultural marketplace by connecting farmers directly with consumers.
+
+Through harvest pre-orders, the platform helps buyers access fresh agricultural products while supporting fair farm-gate pricing and better harvest planning.
+
+**KrishiHaat — From Farm to Your Home.**
+
+---
+
+**Developed as a Full Stack MERN project using Node.js, Express.js, MongoDB, Next.js, and modern web technologies.**
