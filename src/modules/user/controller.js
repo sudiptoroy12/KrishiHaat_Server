@@ -16,6 +16,16 @@ export async function exchangeToken(req, res, next) {
   }
 }
 
+/** POST /api/auth/demo-login - env-only demo credentials -> Better Auth -> JWT. */
+export async function demoLogin(req, res, next) {
+  try {
+    const result = await userService.loginDemoAccount(req.body ?? {});
+    return ok(res, result); // { success, token, sessionToken, user }
+  } catch (err) {
+    return next(err);
+  }
+}
+
 /** GET /api/profile */
 export async function getProfile(req, res, next) {
   try {

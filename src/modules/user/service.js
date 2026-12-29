@@ -11,9 +11,10 @@
 import User from "./model.js";
 import ApiError from "../../utils/apiError.js";
 import { signToken } from "../../utils/jwt.js";
+import env from "../../config/env.js";
 import { getAuth, } from "../../config/betterauth.js";
 import { fromNodeHeaders } from "better-auth/node";
-import { optionalString, requireBoolean, requireId } from "../../utils/validate.js";
+import { optionalString, requireBoolean, requireEnum, requireId } from "../../utils/validate.js";
 import { isDistrict } from "../../utils/districts.js";
 
 /** Public projection - auth infrastructure fields are never exposed. */
@@ -66,6 +67,120 @@ export async function exchangeSession(headers) {
   }
 
   return { token: signToken(doc.email), user: publicUser(doc) };
+}
+
+/* ------------------------------------------------------------------ */
+/* One-click demo login                                               */
+/* ------------------------------------------------------------------ */
+
+export const DEMO_LOGIN_ROLES = ["admin", "operator", "buyer"];
+
+/**
+ * Server-side role -> env mapping. `expectedRole` is the MongoDB role the
+ * account MUST already have - demo login never creates an account, never
+ * promotes a buyer to operator/admin and never flips isVerified.
+ * Buyer maps to Mongo role "user" (the buyer role in this app).
+ */
+const DEMO_ACCOUNT_SPECS = {
+  admin: {
+    label: "admin",
+    emailEnv: "DEMO_ADMIN_EMAIL",
+    passwordEnv: "DEMO_ADMIN_PASSWORD",
+    expectedRole: "admin",
+  },
+  operator: {
+    label: "operator",
+    emailEnv: "DEMO_OPERATOR_EMAIL",
+    passwordEnv: "DEMO_OPERATOR_PASSWORD",
+    expectedRole: "operator",
+  },
+  buyer: {
+    label: "buyer",
+    emailEnv: "DEMO_BUYER_EMAIL",
+    passwordEnv: "DEMO_BUYER_PASSWORD",
+    expectedRole: "user",
+  },
+};
+
+/**
+ * Demo one-click sign-in (POST /api/auth/demo-login).
+ *
+ * Security guarantees:
+ *  - Accepts ONLY { role: "admin" | "operator" | "buyer" }. Any caller-supplied
+ *    email or password is rejected outright - credentials come exclusively
+ *    from server environment variables (env.DEMO_*), never from req.body.
+ *  - Account must already exist in MongoDB with the matching DB role.
+ *  - Password is verified by Better Auth itself (auth.api.signInEmail ->
+ *    scrypt/hash verify + real `sessions` document), never bypassed.
+ *  - That real Better Auth session is then exchanged through exchangeSession
+ *    for our HS256 JWT, so the result is identical to a normal email login
+ *    (including localStorage shape, boot refresh and sign-out revocation).
+ */
+export async function loginDemoAccount(body = {}) {
+  if (body.email !== undefined || body.password !== undefined) {
+    throw new ApiError(400, "Demo login does not accept an email or password in the request");
+  }
+  const roleKey = requireEnum(body.role, DEMO_LOGIN_ROLES, "role");
+
+  if (!env.DEMO_LOGIN_ENABLED) {
+    throw new ApiError(503, "Demo login is disabled on this server");
+  }
+
+  const spec = DEMO_ACCOUNT_SPECS[roleKey];
+  const email = String(env[spec.emailEnv] || "").trim().toLowerCase();
+  const password = env[spec.passwordEnv] || env.DEMO_LOGIN_PASSWORD || "";
+  if (!email || !password) {
+    throw new ApiError(
+      503,
+      "Demo login is not configured on this server yet. Please sign in with your email and password."
+    );
+  }
+
+  const account = await User.findOne({ email }).lean();
+  if (!account) {
+    throw new ApiError(404, `The demo ${spec.label} account is not available on this server`);
+  }
+  if (account.role !== spec.expectedRole) {
+    throw new ApiError(403, `Demo ${spec.label} sign-in refused: account role does not match`);
+  }
+
+  const auth = getAuth();
+  if (!auth) {
+    throw new ApiError(503, "Auth service is not ready yet (database connecting)");
+  }
+
+  let sessionToken = "";
+  try {
+    const signed = await auth.api.signInEmail({
+      body: { email: account.email, password },
+    });
+    sessionToken = signed?.token || "";
+  } catch (err) {
+    // Never forward Better Auth internals or stack traces here; map auth
+    // failures to a clean, honest status. Password value is never logged.
+    const status = Number(err?.statusCode) || 0;
+    if (status === 401 || status === 400 || status === 403) {
+      throw new ApiError(
+        401,
+        "Demo sign-in failed. Please sign in manually with email and password."
+      );
+    }
+    throw new ApiError(503, "Demo sign-in is temporarily unavailable. Please try again.");
+  }
+
+  if (!sessionToken) {
+    throw new ApiError(503, "Demo sign-in failed. Please try again.");
+  }
+
+  const exchanged = await exchangeSession({
+    authorization: `Bearer ${sessionToken}`,
+  });
+
+  return {
+    token: exchanged.token, // our HS256 JWT for Authorization: Bearer
+    sessionToken, // Better Auth session token (boot refresh + logout revoke)
+    user: exchanged.user,
+  };
 }
 
 /** Current user's profile (any authenticated role). */

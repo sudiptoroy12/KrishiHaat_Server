@@ -4,6 +4,7 @@
  * catch-all, so POST /auth/token stays ours).
  *
  * POST   /api/auth/token          exchange Better Auth session -> our JWT
+ * POST   /api/auth/demo-login     one-click demo sign-in (env-only credentials)
  * GET    /api/profile             current user            (any logged-in role)
  * PATCH  /api/profile             whitelisted update      (any logged-in role)
  * GET    /api/admin/users         list users (?role=&search=)   (admin)
@@ -28,6 +29,36 @@ router.post(
   "/auth/token",
   rateLimit({ windowMs: 60_000, max: 30, message: "Too many token requests - please slow down" }),
   userController.exchangeToken
+);
+
+const demoLoginRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 10,
+  message: "Too many demo sign-in attempts - please wait a minute and try again",
+});
+const demoPrivilegedRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 6,
+  keyFn: (req) => `demo-privileged:${req.ip || req.socket?.remoteAddress || "unknown"}`,
+  message: "Too many admin/operator demo attempts - please wait a minute and try again",
+});
+
+// One-click demo login - no verifyToken (like /auth/token, it issues a session).
+// Credentials come ONLY from server env; the browser sends just { role }.
+// Rate limits: 10/min per IP overall, plus a tighter 6/min per IP for the
+// privileged admin/operator roles so demo buttons cannot be used to hammer
+// Better Auth sign-in for elevated accounts.
+router.post(
+  "/auth/demo-login",
+  demoLoginRateLimit,
+  (req, res, next) => {
+    const role = req.body?.role;
+    if (role === "admin" || role === "operator") {
+      return demoPrivilegedRateLimit(req, res, next);
+    }
+    return next();
+  },
+  userController.demoLogin
 );
 
 // Profile (any authenticated role - plan 7.4)

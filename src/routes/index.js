@@ -27,8 +27,9 @@ const router = express.Router();
 // GET /api/health (public)
 router.use("/health", healthRouter);
 
-// User module: POST /api/auth/token, /api/profile, /api/admin/users.
-// Registered before the Better Auth handler so /auth/token is ours (7.3).
+// User module: POST /api/auth/token, POST /api/auth/demo-login,
+// /api/profile, /api/admin/users. Registered before the Better Auth handler
+// so /auth/token and /auth/demo-login stay ours (7.3).
 router.use(userRouter);
 
 // Upload module: POST /api/uploads/image (ImgBB) - public by design so

@@ -422,6 +422,16 @@ async function startServer() {
       GEMINI_TIMEOUT_MS: "800",
       // Point the ImgBB service at the local stub (documented override).
       IMGBB_API_URL: `http://127.0.0.1:${mockImgBB.port}`,
+      // One-click demo login: fake .test.com accounts + test-only passwords
+      // created inside this throwaway DB by sectionDemoLogin. Never uses
+      // real demo emails or SEED_* credentials.
+      DEMO_LOGIN_ENABLED: "true",
+      DEMO_ADMIN_EMAIL: "demo.admin@test.com",
+      DEMO_OPERATOR_EMAIL: "demo.operator@test.com",
+      DEMO_BUYER_EMAIL: "demo.buyer@test.com",
+      DEMO_LOGIN_PASSWORD: "SharedDemoPass1",
+      // Per-role override: admin must use this password, not the shared one.
+      DEMO_ADMIN_PASSWORD: "AdminOnlyDemoPass1",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -2794,6 +2804,188 @@ async function sectionMatrix(fixtures) {
 }
 
 /* ------------------------------------------------------------------ */
+/* One-click demo login                                                */
+/* ------------------------------------------------------------------ */
+async function sectionDemoLogin() {
+  console.log("\n[demo-login: env credentials + Better Auth + rate limits]");
+  const db = mongoose.connection.getClient().db();
+
+  // Create the three fake demo accounts through Better Auth sign-up (real
+  // scrypt hashes + accounts rows), then promote flags via MongoDB exactly
+  // like seed/seed.js does (Better Auth hooks force user/operator on sign-up).
+  const demoSpecs = [
+    {
+      email: "demo.admin@test.com",
+      name: "Demo Admin Fixture",
+      password: "AdminOnlyDemoPass1", // proves DEMO_ADMIN_PASSWORD beats shared password
+      signUpRole: "user",
+      promote: { role: "admin", isVerified: true },
+    },
+    {
+      email: "demo.operator@test.com",
+      name: "Demo Operator Fixture",
+      password: "SharedDemoPass1",
+      signUpRole: "operator",
+      farmName: "Demo Farm",
+      promote: { role: "operator", isVerified: true },
+    },
+    {
+      email: "demo.buyer@test.com",
+      name: "Demo Buyer Fixture",
+      password: "SharedDemoPass1",
+      signUpRole: "user",
+      promote: { role: "user", isVerified: false },
+    },
+  ];
+  for (const spec of demoSpecs) {
+    const res = await signUp({
+      name: spec.name,
+      email: spec.email,
+      password: spec.password,
+      role: spec.signUpRole,
+      district: "Dhaka",
+      phone: "01700000099",
+      ...(spec.farmName ? { farmName: spec.farmName } : {}),
+    });
+    assertEq(res.status, 200, `fixture sign-up ${spec.email}: ${res.data?.message}`);
+    await db.collection("users").updateOne({ email: spec.email }, { $set: spec.promote });
+  }
+
+  // Track sessionTokens from tests so we can clean up sessions at the end.
+  const issuedSessionTokens = [];
+
+  await test("demo admin logs in via Better Auth + JWT (per-role password override, no secret leaked)", async () => {
+    const { status, data } = await api("POST", "/auth/demo-login", { body: { role: "admin" } });
+    assertEq(status, 200, `status: ${data?.message}`);
+    assertEq(data.success, true, "success");
+    assertEq(data.user.role, "admin", "role");
+    assertEq(data.user.email, "demo.admin@test.com", "email");
+    assert(typeof data.token === "string" && data.token.length > 20, "JWT returned");
+    assert(typeof data.sessionToken === "string" && data.sessionToken.length > 10, "sessionToken returned");
+    const raw = JSON.stringify(data);
+    assert(!raw.includes("AdminOnlyDemoPass1") && !raw.includes("SharedDemoPass1"), "password must never be returned");
+
+    // Returned JWT passes admin gate.
+    const adminRes = await api("GET", "/admin/users", { token: data.token });
+    assertEq(adminRes.status, 200, `GET /admin/users with demo JWT: ${adminRes.status}`);
+
+    // Returned sessionToken is a REAL Better Auth session (exchanges at /auth/token).
+    const exchanged = await api("POST", "/auth/token", { token: data.sessionToken });
+    assertEq(exchanged.status, 200, `sessionToken exchange: ${exchanged.status}`);
+    assertEq(exchanged.data.user.role, "admin", "re-exchanged role");
+    issuedSessionTokens.push(data.sessionToken);
+  });
+
+  await test("demo operator logs in (verified) and cannot reach admin routes", async () => {
+    const { status, data } = await api("POST", "/auth/demo-login", { body: { role: "operator" } });
+    assertEq(status, 200, `status: ${data?.message}`);
+    assertEq(data.user.role, "operator", "role");
+    assertEq(data.user.isVerified, true, "isVerified from DB");
+    assertEq(data.user.email, "demo.operator@test.com", "email");
+    assert(!JSON.stringify(data).includes("SharedDemoPass1"), "password not leaked");
+    issuedSessionTokens.push(data.sessionToken);
+
+    assertEq((await api("GET", "/batches/mine", { token: data.token })).status, 200, "GET /batches/mine");
+    assertEq((await api("GET", "/admin/users", { token: data.token })).status, 403, "GET /admin/users -> 403");
+  });
+
+  await test("demo buyer logs in as user and is blocked from operator/admin routes", async () => {
+    const { status, data } = await api("POST", "/auth/demo-login", { body: { role: "buyer" } });
+    assertEq(status, 200, `status: ${data?.message}`);
+    assertEq(data.user.role, "user", "role");
+    assertEq(data.user.email, "demo.buyer@test.com", "email");
+    issuedSessionTokens.push(data.sessionToken);
+
+    assertEq((await api("GET", "/orders/my", { token: data.token })).status, 200, "GET /orders/my");
+    assertEq((await api("GET", "/admin/users", { token: data.token })).status, 403, "GET /admin/users -> 403");
+    assertEq(
+      (await api("POST", "/batches", { token: data.token, body: { title: "x" } })).status,
+      403,
+      "POST /batches -> 403"
+    );
+  });
+
+  await test("demo login rejects an unknown role with 400", async () => {
+    const { status, data } = await api("POST", "/auth/demo-login", { body: { role: "superadmin" } });
+    assertEq(status, 400, "status");
+    assertEq(data.success, false, "success");
+  });
+
+  await test("demo login refuses caller-supplied email or password (400) and mints nothing", async () => {
+    const { status, data } = await api("POST", "/auth/demo-login", {
+      body: { role: "admin", email: "buyer@test.com", password: "Secret1" },
+    });
+    assertEq(status, 400, "status");
+    assert(!data.token && !data.sessionToken, "no token may be minted from client credentials");
+
+    const emailOnly = await api("POST", "/auth/demo-login", {
+      body: { role: "buyer", email: "admin@test.com" },
+    });
+    assertEq(emailOnly.status, 400, "email-only override status");
+    assert(!emailOnly.data.token, "no token on email-only override");
+  });
+
+  await test("demo login refuses an account whose DB role does not match the button (403)", async () => {
+    await db.collection("users").updateOne({ email: "demo.buyer@test.com" }, { $set: { role: "operator" } });
+    try {
+      const { status, data } = await api("POST", "/auth/demo-login", { body: { role: "buyer" } });
+      assertEq(status, 403, "status");
+      assert(!data.token && !data.sessionToken, "no token on role mismatch");
+    } finally {
+      await db.collection("users").updateOne({ email: "demo.buyer@test.com" }, { $set: { role: "user" } });
+    }
+  });
+
+  await test("demo login returns 404 when the configured demo account does not exist", async () => {
+    await db.collection("users").updateOne(
+      { email: "demo.operator@test.com" },
+      { $set: { email: "demo.operator.renamed@test.com" } }
+    );
+    try {
+      const { status, data } = await api("POST", "/auth/demo-login", { body: { role: "operator" } });
+      assertEq(status, 404, "status");
+      assert(!data.token, "no token for missing account");
+    } finally {
+      await db.collection("users").updateOne(
+        { email: "demo.operator.renamed@test.com" },
+        { $set: { email: "demo.operator@test.com" } }
+      );
+    }
+  });
+
+  await test("demo login creates a revocable Better Auth session (sign-out kills it)", async () => {
+    const sessionToken = issuedSessionTokens[2]; // buyer's Better Auth session token
+    assert(sessionToken, "buyer session token recorded");
+    const out = await api("POST", "/auth/sign-out", { token: sessionToken, body: {} });
+    assert(out.status === 200 || out.status === 204, `sign-out status: ${out.status}`);
+    const sessionAfter = await api("GET", "/auth/get-session", { token: sessionToken });
+    assert(!sessionAfter.data || !sessionAfter.data.user, "Better Auth session must be revoked after sign-out");
+    // The JWT minted earlier still follows the standard stateless JWT rule,
+    // while role/isVerified are still re-read from Mongo on every request.
+  });
+
+  await test("demo login is rate limited per IP (429 + Retry-After after 10/min)", async () => {
+    // Budget check: earlier tests made 8 calls to /auth/demo-login from
+    // 127.0.0.1 (admin, operator, buyer, bad role, 2 credential-override
+    // attempts, role mismatch, missing account). 2 remain in the 10/min
+    // window; the 11th request must be rejected with 429.
+    for (let i = 0; i < 2; i += 1) {
+      const res = await api("POST", "/auth/demo-login", { body: { role: "bad-role" } });
+      assertEq(res.status, 400, `request ${9 + i} should hit handler, not 429`);
+    }
+    const limited = await api("POST", "/auth/demo-login", { body: { role: "bad-role" } });
+    assertEq(limited.status, 429, "11th request must be rate limited");
+    assertEq(limited.data.success, false, "error shape");
+    assert(limited.headers.get("retry-after"), "Retry-After header present");
+  });
+
+  // Clean up the sessions we created so later suite sections see a tidy DB.
+  await db.collection("sessions").deleteMany({
+    token: { $in: issuedSessionTokens.filter(Boolean) },
+  });
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 async function main() {
@@ -2824,6 +3016,9 @@ async function main() {
     await sectionAi(fixtures);
     await sectionStats(fixtures);
     await sectionMatrix(fixtures);
+    // Runs LAST: its final test intentionally exhausts the per-IP
+    // demo-login rate limit, which must not affect any other section.
+    await sectionDemoLogin();
     // (all sections landed - see the section list above)
   } finally {
     await mongoose.disconnect().catch(() => {});

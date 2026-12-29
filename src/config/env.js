@@ -103,6 +103,22 @@ const env = Object.freeze({
   // own 40s AbortSignal budget.
   GEMINI_TIMEOUT_MS: Number(process.env.GEMINI_TIMEOUT_MS) || 20000,
 
+  // One-click demo login on /login (POST /api/auth/demo-login).
+  // Server-only credentials - never returned to or logged for the browser.
+  // The password for the three demo accounts lives ONLY here (env), either
+  // shared via DEMO_LOGIN_PASSWORD or per role via DEMO_*_PASSWORD (which
+  // takes precedence when set). Emails default to the demo accounts and
+  // can be overridden per deployment. DEMO_LOGIN_ENABLED=false is a kill
+  // switch (demo login also stays off with 503 until a password is set).
+  DEMO_LOGIN_ENABLED: (process.env.DEMO_LOGIN_ENABLED || "true").trim().toLowerCase() !== "false",
+  DEMO_LOGIN_PASSWORD: process.env.DEMO_LOGIN_PASSWORD || "",
+  DEMO_ADMIN_PASSWORD: process.env.DEMO_ADMIN_PASSWORD || "",
+  DEMO_OPERATOR_PASSWORD: process.env.DEMO_OPERATOR_PASSWORD || "",
+  DEMO_BUYER_PASSWORD: process.env.DEMO_BUYER_PASSWORD || "",
+  DEMO_ADMIN_EMAIL: process.env.DEMO_ADMIN_EMAIL || "admin@gmail.com",
+  DEMO_OPERATOR_EMAIL: process.env.DEMO_OPERATOR_EMAIL || "operator@gmail.com",
+  DEMO_BUYER_EMAIL: process.env.DEMO_BUYER_EMAIL || "shuvo@gmail.com",
+
   isProduction: (process.env.NODE_ENV || "development") === "production",
 });
 
